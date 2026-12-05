@@ -91,8 +91,8 @@ export const INTERNAL_CANVAS_MODEL = {
 export const INTERNAL_WRITER_MODEL = {
   id: "lemai-writer",
   name: "LemAI Writer",
-  bytes: 15400000,
-  v: 2,
+  bytes: 15320000,
+  v: 3,
   shards: ["lemai-writer.lmai"],
 };
 

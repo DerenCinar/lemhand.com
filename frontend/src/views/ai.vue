@@ -11,7 +11,7 @@ import {
 } from '../lemai/py_runner.js'
 import { readUploadedFile } from '../lemai/file_reader.js'
 import { findRelevantDocPassages, isSummaryRequest, summarizeAttachments } from '../lemai/doc_analyzer.js'
-import { detectWritingRequest } from '../lemai/writer_helper.js'
+import { buildWriterPrompt, detectWritingRequest, ensureWriterOnTopic, fetchWriterWebResearch } from '../lemai/writer_helper.js'
 import {
   INTERNAL_CANVAS_MODEL,
   INTERNAL_PY_MODEL,
@@ -559,14 +559,30 @@ async function runCanvasGeneration(promptText, myReqId) {
 }
 
 let writerInlineMode = false
+let activeWriterPrefix = ''
+let activeWriterSpec = null
 
 async function runWriterGeneration(promptText, myReqId, autoSpec = null) {
   writerInlineMode = Boolean(autoSpec)
+  const spec = autoSpec || {
+    format: writerFormat.value,
+    tone: writerTone.value,
+    length: writerLength.value,
+    rubric: writerRubric.value
+      .split(/\r?\n/)
+      .map((s) => s.replace(/^[-*•\d.)\s]+/, '').trim())
+      .filter(Boolean)
+      .join(' | ') || 'Clear structure | Engaging introduction | Supporting details | Strong conclusion',
+    topic: promptText,
+    facts: '',
+    ragInfo: null,
+  }
+
   if (autoSpec) {
-    writerFormat.value = autoSpec.format
-    writerTone.value = autoSpec.tone
-    writerLength.value = autoSpec.length
-    writerRubric.value = autoSpec.rubric.split(' | ').join('\n')
+    writerFormat.value = spec.format
+    writerTone.value = spec.tone
+    writerLength.value = spec.length
+    writerRubric.value = spec.rubric.split(' | ').join('\n')
   } else {
     studioMode.value = 'writer'
   }
@@ -575,9 +591,10 @@ async function runWriterGeneration(promptText, myReqId, autoSpec = null) {
   const idx = messages.value.push({
     id: ++reqCounter,
     role: 'assistant',
-    text: autoSpec ? 'Writing...' : 'Preparing LemAI Writer...',
+    text: knobRag.value && spec.format !== 'Email' ? 'Researching topic on the web...' : 'Writing...',
     sourceModel: autoSpec ? activeModel.value.name : 'LemAI Writer',
     meta: autoSpec ? activeModel.value.name : `LemAI Writer • ${writerFormat.value}`,
+    ragInfo: null,
     streaming: true,
     studioLink: 'writer',
     copied: false,
@@ -586,38 +603,36 @@ async function runWriterGeneration(promptText, myReqId, autoSpec = null) {
   activeSpecialistSlot = 'writer'
   scrollToBottom()
 
-  const rubricLine = autoSpec
-    ? autoSpec.rubric
-    : (writerRubric.value
-      .split(/\r?\n/)
-      .map((s) => s.replace(/^[-*•\d.)\s]+/, '').trim())
-      .filter(Boolean)
-      .join(' | ') || 'Clear structure | Engaging introduction | Supporting details | Strong conclusion')
+  // Live Web Research for Essays, Reports & Stories (supports multi-entity topics like "Bart Simpson visiting Jason Duval"!)
+  if (knobRag.value && spec.format !== 'Email') {
+    await fetchWriterWebResearch(spec, lookupOnlineFacts)
+    if (currentReqId !== myReqId || !generating.value) return
+    if (spec.ragInfo && messages.value[idx]) {
+      messages.value[idx].ragInfo = spec.ragInfo
+      messages.value[idx].text = 'Writing with live web research...'
+    }
+  }
+
+  const built = buildWriterPrompt(spec)
+  activeWriterPrefix = built.prefix
+  activeWriterSpec = spec
 
   const cfg = await resolveSecureLoadConfig(INTERNAL_WRITER_MODEL)
-  const prompt = autoSpec
-    ? autoSpec.prompt
-    : (`Format: ${writerFormat.value}\n` +
-      `Tone: ${writerTone.value}\n` +
-      `Length: ${writerLength.value}\n` +
-      `Rubric: ${rubricLine}\n` +
-      `Topic: ${promptText}\n---\n`)
-
   worker?.postMessage({
     type: 'specialistGenerate',
     reqId: myReqId,
     slot: 'writer',
     label: autoSpec ? activeModel.value.name : 'LemAI Writer',
     cfg,
-    prompt,
+    prompt: built.prompt,
     stopMarkers: ['===END===', '\nFormat:'],
     includeStopMarker: false,
     params: {
-      temperature: 0.45,
-      topK: 40,
-      topP: 0.92,
-      repetitionPenalty: 1.08,
-      maxTokens: writerLength.value === 'Long' ? 760 : (writerLength.value === 'Short' ? 360 : 560),
+      temperature: 0.30,
+      topK: 28,
+      topP: 0.90,
+      repetitionPenalty: 1.05,
+      maxTokens: writerLength.value === 'Long' ? 760 : (writerLength.value === 'Short' ? 380 : 580),
     },
   })
 }
@@ -1018,10 +1033,11 @@ onMounted(() => {
           messages.value[activeMsgIdx].meta = `LemAI Canvas • ${msg.tokPerSec.toFixed(1)} tok/s`
         }
       } else if (msg.slot === 'writer') {
-        writerDoc.value = msg.text
+        const fullDoc = activeWriterPrefix + msg.text
+        writerDoc.value = fullDoc
         if (activeMsgIdx >= 0 && messages.value[activeMsgIdx]) {
           if (writerInlineMode) {
-            messages.value[activeMsgIdx].text = msg.text
+            messages.value[activeMsgIdx].text = fullDoc
             messages.value[activeMsgIdx].meta = `${activeModel.value.name} • ${msg.tokPerSec.toFixed(1)} tok/s`
             scrollToBottom()
           } else {
@@ -1045,7 +1061,10 @@ onMounted(() => {
           : `Built "${canvasTitle.value}" in the Canvas preview pane! Switch between Preview and Code on the right, or ask me to tweak anything.`
         finishGeneration(summary, msg.tokens, msg.tokPerSec)
       } else if (msg.slot === 'writer') {
-        const finalDoc = (msg.text || '').trim()
+        const rawFinal = (activeWriterPrefix + (msg.text || '')).trim()
+        const finalDoc = msg.stopped ? rawFinal : ensureWriterOnTopic(rawFinal, activeWriterSpec)
+        activeWriterPrefix = ''
+        activeWriterSpec = null
         writerDoc.value = finalDoc
         if (writerInlineMode) {
           writerInlineMode = false
@@ -1350,7 +1369,7 @@ onUnmounted(() => {
                   </details>
 
                   <details v-if="msg.ragInfo" class="rag-details">
-                    <summary>Searched {{ msg.ragInfo.source }}</summary>
+                    <summary>{{ msg.ragInfo.source }}</summary>
                     <p>{{ msg.ragInfo.summary }}</p>
                     <div v-if="msg.ragInfo.sources && msg.ragInfo.sources.length" class="web-sources">
                       <a
@@ -2445,15 +2464,31 @@ onUnmounted(() => {
 }
 
 .rag-details {
-  border-radius: 12px;
+  border-radius: 14px;
   border: 1px solid var(--border-strong);
   background: var(--accent-soft);
-  padding: 6px 11px;
+  padding: 9px 15px !important;
+  margin: 0 0 4px 0 !important;
   font-size: 12.5px;
   color: var(--text-muted);
 }
-.rag-details summary { cursor: pointer; font-weight: 600; color: var(--accent-bright); list-style: none; }
-.rag-details p { margin: 6px 0 2px !important; line-height: 1.45; color: var(--text); }
+.rag-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--accent-bright);
+  list-style: none;
+  padding: 0 !important;
+  margin: 0 !important;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.rag-details summary::-webkit-details-marker { display: none; }
+.rag-details summary::before {
+  content: "🌐";
+  font-size: 12px;
+}
+.rag-details p { margin: 8px 0 2px !important; padding: 0 !important; line-height: 1.5; color: var(--text); }
 .web-sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
 .web-src-link {
   display: inline-flex;
