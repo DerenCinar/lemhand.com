@@ -349,50 +349,222 @@ async function tryFetchDefinition(question) {
   }
 }
 
-// ---------------------------------------------------------------- 4. Smart Multi-Section Wikipedia + Simple Wikipedia
+// ---------------------------------------------------------------- 4. Real Multi-Source Web Search (DuckDuckGo + Deep Multi-Page/Table/List Search)
+const LIST_QUERY_RE = /\b(list\b|all\s+\d+|all\s+the\b|name\s+(?:all|the)\b|what\s+are\s+(?:all\s+)?the\s+\d+|what\s+are\s+the\s+(?:50|fifty|seven|7|eight|8|nine|9|ten|10|twelve|12)|50\s+(?:us\s+|u\.s\.\s+)?states|fifty\s+states|planets\s+in|continents|oceans|wonders\s+of|presidents\s+of|countries\s+in|elements\s+in|amendments)\b/i;
+
 function extractCoreQuery(question) {
   let q = question.trim().replace(/[?!.\s]+$/, "");
   q = q.replace(/\s+and\s+(?:where|when|what|how|why|who)\b.*$/i, "").trim();
   const stripped = q.replace(
-    /^(?:(?:hey\s+lemmy|hi\s+lemmy|lemmy|so|well|wait|ok|okay)[,\s]+)*(?:can\s+you\s+tell\s+me\s+|do\s+you\s+know\s+|what\s+can\s+(?:i|you|we)\s+do\s+(?:in|at|near)\s+|what\s+things\s+(?:are\s+there\s+)?to\s+do\s+(?:in|at)\s+|what\s+trains?\s+can\s+(?:i|you)\s+take\s+(?:at|from|to)\s+|what\s+(?:is|are)\s+the\s+best\s+(?:things|places|food|foods)\s+(?:in|to\s+try\s+in)\s+|what\s+is\s+the\s+|what's\s+the\s+|what\s+is\s+|what's\s+|what\s+are\s+|who\s+is\s+the\s+|who's\s+the\s+|who\s+is\s+|who\s+was\s+|where\s+is\s+the\s+|where\s+is\s+|where's\s+|where\s+does\s+|when\s+was\s+the\s+|when\s+was\s+|tell\s+me\s+about\s+(?:the\s+)?|explain\s+(?:the\s+)?)/i,
+    /^(?:(?:hey\s+lemmy|hi\s+lemmy|lemmy|lemai|so|well|wait|ok|okay)[,\s]+)*(?:can\s+you\s+(?:tell\s+me|list|name|search(?:\s+for)?|look\s+up|find)\s+|please\s+(?:list|name|tell\s+me)\s+|list\s+(?:all\s+)?(?:the\s+)?|name\s+(?:all\s+)?(?:the\s+)?|search\s+(?:the\s+web\s+for\s+|for\s+)?|do\s+you\s+know\s+|what\s+can\s+(?:i|you|we)\s+do\s+(?:in|at|near)\s+|what\s+things\s+(?:are\s+there\s+)?to\s+do\s+(?:in|at)\s+|what\s+(?:is|are)\s+the\s+best\s+(?:things|places|food|foods)\s+(?:in|to\s+try\s+in)\s+|what\s+is\s+the\s+|what's\s+the\s+|what\s+is\s+|what's\s+|what\s+are\s+(?:all\s+)?(?:the\s+)?|who\s+is\s+the\s+|who's\s+the\s+|who\s+is\s+|who\s+was\s+|where\s+is\s+the\s+|where\s+is\s+|where's\s+|where\s+does\s+|when\s+was\s+the\s+|when\s+was\s+|tell\s+me\s+(?:all\s+)?(?:about\s+)?(?:the\s+)?|explain\s+(?:the\s+)?)/i,
     ""
   ).trim();
   return stripped.length >= 2 ? stripped : contentTokens(question).slice(0, 6).join(" ");
+}
+
+function stripHtmlTags(html) {
+  return String(html || "")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<sup[^>]*>[\s\S]*?<\/sup>/gi, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;|&#160;|&#x0*a0;/gi, " ")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&ndash;|&mdash;/gi, "-")
+    .replace(/\[[^\]]+\]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractItemsFromWikiHtml(html, expectedCount = 0) {
+  const candidates = [];
+
+  // 1. Parse wikitable rows (e.g., 50 US states, countries, presidents, planets)
+  const tables = html.match(/<table[^>]*wikitable[^>]*>[\s\S]*?<\/table>/gi) || [];
+  for (const tbl of tables.slice(0, 4)) {
+    const rows = tbl.match(/<tr[\s\S]*?<\/tr>/gi) || [];
+    const items = [];
+    for (const row of rows) {
+      // Prefer <th scope="row"> (standard Wikipedia data table row label)
+      let cell = row.match(/<th[^>]*scope=["']row["'][^>]*>([\s\S]*?)<\/th>/i)?.[1];
+      if (!cell) {
+        // Fallback: first <td> with a link (skip header rows with only <th>)
+        if (!/<td[\s>]/i.test(row)) continue;
+        const tds = row.match(/<td[^>]*>([\s\S]*?)<\/td>/gi) || [];
+        for (const td of tds.slice(0, 2)) {
+          const link = td.match(/<a[^>]*title=["'][^"']+["'][^>]*>([\s\S]*?)<\/a>/i)?.[1];
+          if (link && stripHtmlTags(link).length >= 2 && !/^\d+$/.test(stripHtmlTags(link))) {
+            cell = link;
+            break;
+          }
+        }
+      }
+      if (!cell) continue;
+      // Extract clean primary name (strip parenthetical notes / footnotes)
+      let name = stripHtmlTags(cell).replace(/\s*\([^)]*\)\s*/g, " ").replace(/[*†‡]+/g, "").trim();
+      if (name.length >= 2 && name.length <= 55 && !/^(name|state|country|flag|map|total|rank|no\.?|#)$/i.test(name)) {
+        if (!items.includes(name)) items.push(name);
+      }
+    }
+    if (items.length >= 4) candidates.push(items);
+  }
+
+  // 2. Also parse ordered/unordered lists inside main content (e.g., 7 Wonders, Planets, Continents)
+  const lists = html.match(/<(?:ol|ul)[^>]*>[\s\S]*?<\/(?:ol|ul)>/gi) || [];
+  for (const lst of lists.slice(0, 12)) {
+    if (/toc|navbox|reflist|references|mw-editsection/i.test(lst)) continue;
+    const lis = lst.match(/<li[^>]*>([\s\S]*?)<\/li>/gi) || [];
+    const items = [];
+    for (const li of lis) {
+      const lead = li.match(/<(?:b|strong|a)[^>]*>([\s\S]*?)<\/(?:b|strong|a)>/i)?.[1] || li;
+      const name = stripHtmlTags(lead).split(/[:(–—-]/)[0].trim();
+      if (name.length >= 2 && name.length <= 60 && !/^(see also|references|external links|notes|edit)$/i.test(name)) {
+        if (!items.includes(name)) items.push(name);
+      }
+    }
+    if (items.length >= 4 && items.length <= 65) candidates.push(items);
+  }
+
+  if (!candidates.length) return null;
+  if (expectedCount > 0) {
+    // Pick the candidate closest to expectedCount (e.g. 50 for "50 states"!)
+    candidates.sort((a, b) => Math.abs(a.length - expectedCount) - Math.abs(b.length - expectedCount));
+    const best = candidates[0];
+    if (Math.abs(best.length - expectedCount) <= Math.max(3, Math.round(expectedCount * 0.15))) {
+      return best.slice(0, expectedCount);
+    }
+  }
+  // Prefer lists with 5..55 items
+  const reasonable = candidates.filter((c) => c.length >= 5 && c.length <= 55);
+  return (reasonable[0] || candidates[0]).slice(0, 60);
+}
+
+async function tryFetchStructuredWebList(question, coreQuery, signal) {
+  const low = question.toLowerCase();
+  const numM = low.match(/\b(\d{1,3})\b/);
+  let expectedCount = numM ? Number(numM[1]) : 0;
+  if (/\bfifty\b/.test(low)) expectedCount = 50;
+  else if (/\bseven\b/.test(low)) expectedCount = 7;
+  else if (/\beight\b/.test(low)) expectedCount = 8;
+
+  // Map common list queries to their cleanest Wikipedia list page query
+  let listSearch = `List of ${coreQuery}`;
+  if (/\b(50|fifty)\s*(?:u\.?s\.?a?\.?\s*|united\s+states\s+|american\s+)?states\b/i.test(low) || /^states\s+of\s+(?:the\s+)?(?:us|usa|united\s+states)/i.test(coreQuery)) {
+    listSearch = "List of states and territories of the United States";
+    expectedCount = 50;
+  } else if (/\bplanets\b/i.test(low)) {
+    listSearch = "Solar System planets";
+    expectedCount = expectedCount || 8;
+  } else if (/\b7\s+wonders|seven\s+wonders/i.test(low)) {
+    listSearch = /\bmodern|new\b/i.test(low) ? "New 7 Wonders of the World" : "Seven Wonders of the Ancient World";
+    expectedCount = 7;
+  } else if (/\bcontinents\b/i.test(low)) {
+    listSearch = "Continent";
+    expectedCount = 7;
+  }
+
+  const sUrl = `https://en.wikipedia.org/w/api.php?` + new URLSearchParams({
+    action: "query", list: "search", srsearch: listSearch, srlimit: "3", format: "json", origin: "*",
+  });
+  const sRes = await fetch(sUrl, { signal });
+  if (!sRes.ok) return null;
+  const sData = await sRes.json();
+  const hits = sData?.query?.search || [];
+  if (!hits.length) return null;
+
+  for (const hit of hits.slice(0, 2)) {
+    const pUrl = `https://en.wikipedia.org/w/api.php?` + new URLSearchParams({
+      action: "parse", page: hit.title, prop: "text", redirects: "1", format: "json", origin: "*",
+    });
+    const pRes = await fetch(pUrl, { signal });
+    if (!pRes.ok) continue;
+    const pData = await pRes.json();
+    const html = pData?.parse?.text?.["*"];
+    if (!html) continue;
+
+    const items = extractItemsFromWikiHtml(html, expectedCount);
+    if (items && items.length >= 4) {
+      const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(hit.title.replace(/ /g, "_"))}`;
+      const numbered = items.length <= 15
+        ? items.map((it, i) => `${i + 1}. ${it}`).join("\n")
+        : items.map((it, i) => `${i + 1}. ${it}`).join(", ");
+      const cleanLabel = coreQuery.replace(new RegExp(`^${items.length}\\s+`, "i"), "").trim() || coreQuery;
+      const directAnswer = `Here are the ${items.length} ${cleanLabel}:\n\n${numbered}`;
+      return {
+        source: `Web Search: ${hit.title}`,
+        topic: hit.title,
+        summary: `Complete list (${items.length} items) extracted from ${hit.title}: ${items.slice(0, 12).join(", ")}${items.length > 12 ? ", ..." : ""}`,
+        directAnswer,
+        sources: [{ title: hit.title, url, snippet: `${items.length} items extracted` }],
+      };
+    }
+  }
+  return null;
+}
+
+async function fetchDuckDuckGo(query, signal) {
+  try {
+    const u = `https://api.duckduckgo.com/?` + new URLSearchParams({
+      q: query, format: "json", no_html: "1", skip_disambig: "1",
+    });
+    const r = await fetch(u, { signal });
+    if (!r.ok) return null;
+    const d = await r.json();
+    const parts = [];
+    if (d.Answer) parts.push(cleanAscii(d.Answer));
+    if (d.AbstractText) parts.push(cleanAscii(d.AbstractText));
+    if (!parts.length && Array.isArray(d.RelatedTopics)) {
+      for (const rt of d.RelatedTopics.slice(0, 3)) {
+        if (rt?.Text) parts.push(cleanAscii(rt.Text));
+      }
+    }
+    if (!parts.length) return null;
+    return {
+      title: d.Heading || query,
+      url: d.AbstractURL || `https://duckduckgo.com/?q=${encodeURIComponent(query)}`,
+      text: parts.join(" "),
+      sourceName: d.AbstractSource || "DuckDuckGo",
+    };
+  } catch {
+    return null;
+  }
 }
 
 function selectBestParagraphs(fullExtract, question, maxChars) {
   const paras = fullExtract
     .split(/\n+/)
     .map((p) => cleanAscii(p))
-    .filter((p) => p.length >= 45 && !p.startsWith("=="));
+    .filter((p) => p.length >= 35 && !p.startsWith("=="));
   if (!paras.length) return "";
 
   const qToks = new Set(contentTokens(question));
-  // Always take a crisp 1-sentence intro anchor + the highest-scoring question-specific paragraph!
   const introSents = paras[0].split(/(?<=[.!?])\s+/);
-  const introAnchor = introSents[0] || paras[0].slice(0, 200);
+  const introAnchor = introSents[0] || paras[0].slice(0, 220);
 
-  let bestPara = "";
-  let bestScore = -1;
+  // Rank ALL sections/paragraphs by relevance to the user's question (not just intro!)
+  const scored = [];
   for (let i = 1; i < paras.length; i++) {
     const pToks = new Set(contentTokens(paras[i]));
     let hits = 0;
     for (const t of qToks) if (pToks.has(t)) hits++;
-    const score = hits / Math.max(1, Math.pow(qToks.size, 0.6));
-    if (score > bestScore && hits >= 1) {
-      bestScore = score;
-      bestPara = paras[i];
-    }
+    const score = hits / Math.max(1, Math.pow(qToks.size, 0.55));
+    if (hits >= 1) scored.push({ score, text: paras[i] });
   }
+  scored.sort((a, b) => b.score - a.score);
 
   let combined = introAnchor;
-  if (bestPara && bestScore >= 0.35 && combined.length + 60 < maxChars) {
-    const bSents = bestPara.split(/(?<=[.!?])\s+/);
-    for (const s of bSents) {
-      if (combined.length + s.length + 1 <= maxChars) {
-        combined += " " + s;
-      } else {
-        break;
+  if (scored.length && scored[0].score >= 0.3 && combined.length + 60 < maxChars) {
+    for (const item of scored.slice(0, 2)) {
+      const sents = item.text.split(/(?<=[.!?])\s+/);
+      for (const s of sents) {
+        if (combined.length + s.length + 1 <= maxChars) {
+          combined += " " + s;
+        } else {
+          break;
+        }
       }
     }
   } else {
@@ -407,9 +579,9 @@ function selectBestParagraphs(fullExtract, question, maxChars) {
   return combined.length <= maxChars ? combined : combined.slice(0, maxChars).replace(/\s+\S*$/, "") + ".";
 }
 
-async function fetchWikiSite(host, query, fullQuestion, maxChars, signal) {
-  const sUrl = `https://${host}/w/api.php?` + new URLSearchParams({
-    action: "query", list: "search", srsearch: query, srlimit: "2", format: "json", origin: "*",
+async function fetchDeepWebResults(query, fullQuestion, maxChars, signal) {
+  const sUrl = `https://en.wikipedia.org/w/api.php?` + new URLSearchParams({
+    action: "query", list: "search", srsearch: query, srlimit: "4", format: "json", origin: "*",
   });
   const sRes = await fetch(sUrl, { signal });
   if (!sRes.ok) return null;
@@ -417,42 +589,71 @@ async function fetchWikiSite(host, query, fullQuestion, maxChars, signal) {
   const hits = sData?.query?.search || [];
   if (!hits.length) return null;
 
-  const title = hits[0].title;
-  const eUrl = `https://${host}/w/api.php?` + new URLSearchParams({
-    action: "query", prop: "extracts", explaintext: "1", exchars: "10000", redirects: "1",
-    titles: title, format: "json", origin: "*",
+  // Fetch extracts for top 2 matching pages in a single batched API call
+  const topTitles = hits.slice(0, 2).map((h) => h.title);
+  const eUrl = `https://en.wikipedia.org/w/api.php?` + new URLSearchParams({
+    action: "query", prop: "extracts", explaintext: "1", exchars: "14000", redirects: "1",
+    titles: topTitles.join("|"), format: "json", origin: "*",
   });
   const eRes = await fetch(eUrl, { signal });
   if (!eRes.ok) return null;
   const eData = await eRes.json();
-  const pages = eData?.query?.pages || {};
-  let extract = "";
-  for (const p of Object.values(pages)) {
-    if (p?.extract) { extract = p.extract; break; }
+  const pages = Object.values(eData?.query?.pages || {}).filter((p) => p?.extract && p.extract.length >= 40);
+  if (!pages.length) return null;
+
+  // Pick best primary page matching query tokens
+  const qToks = contentTokens(fullQuestion);
+  pages.sort((a, b) => {
+    const sa = qToks.filter((t) => a.title.toLowerCase().includes(t)).length;
+    const sb = qToks.filter((t) => b.title.toLowerCase().includes(t)).length;
+    return sb - sa;
+  });
+
+  const primary = pages[0];
+  const primaryBudget = pages.length > 1 ? Math.round(maxChars * 0.72) : maxChars;
+  let combined = selectBestParagraphs(primary.extract, fullQuestion, primaryBudget);
+
+  const sources = [];
+  for (const h of hits.slice(0, 3)) {
+    sources.push({
+      title: h.title,
+      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(h.title.replace(/ /g, "_"))}`,
+      snippet: stripHtmlTags(h.snippet || "").slice(0, 140),
+    });
   }
-  if (!extract || extract.length < 40) return null;
-  const summary = selectBestParagraphs(extract, fullQuestion, maxChars);
-  if (summary.length < 30) return null;
-  const label = host.startsWith("simple.") ? `Simple Wikipedia: ${title}` : `Wikipedia: ${title}`;
-  return { source: label, topic: title, summary };
+
+  // Add second source perspective if room remains
+  if (pages.length > 1 && combined.length + 80 < maxChars) {
+    const secText = selectBestParagraphs(pages[1].extract, fullQuestion, maxChars - combined.length - 10);
+    if (secText.length > 40) {
+      combined += " " + secText;
+    }
+  }
+
+  if (combined.length < 30) return null;
+  return {
+    source: `Web Search (${sources.length} sources)`,
+    topic: primary.title,
+    summary: combined.slice(0, maxChars),
+    sources,
+  };
 }
 
-export async function lookupOnlineFacts(question, lastTopic = "", maxChars = 420) {
+export async function lookupOnlineFacts(question, lastTopic = "", maxChars = 640) {
   if (shouldSkipSearch(question)) return null;
 
   // 1. Check Wiktionary for explicit definition queries
   const def = await tryFetchDefinition(question);
   if (def) return def;
 
-  // 2. Resolve follow-up questions against lastTopic instead of searching random pronouns!
+  // 2. Resolve follow-up questions against lastTopic
   const qToks = contentTokens(question);
   const isFollowup = Boolean(lastTopic) && (
-    (FOLLOWUP_RE.test(question) && qToks.length <= 4 && !/[A-Z][a-z]+/.test(question.slice(1)))
+    FOLLOWUP_RE.test(question) && qToks.length <= 4 && !/[A-Z][a-z]+/.test(question.slice(1))
   );
-  // If there are zero real content words (e.g. "What can you do?") and it's not a follow-up, skip Wikipedia!
   if (qToks.length === 0 && !isFollowup) return null;
 
-  let searchQuery = isFollowup ? lastTopic : extractCoreQuery(question);
+  const searchQuery = isFollowup ? lastTopic : extractCoreQuery(question);
   if (!searchQuery || searchQuery.length < 2) return null;
   if (!isFollowup && contentTokens(searchQuery).length === 0) return null;
 
@@ -460,29 +661,51 @@ export async function lookupOnlineFacts(question, lastTopic = "", maxChars = 420
   if (wikiCache.has(key)) return wikiCache.get(key);
 
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 5000);
+  const timer = setTimeout(() => ctrl.abort(), 7000);
   try {
-    // Try Simple English Wikipedia first for concise "what is / explain" questions (clearer for small models!),
-    // otherwise full multi-section English Wikipedia
-    const preferSimple = /^(?:what\s+is|what\s+are|explain)\b/i.test(question.trim()) && !isFollowup;
-    let res = null;
-    if (preferSimple) {
-      res = await fetchWikiSite("simple.wikipedia.org", searchQuery, question, maxChars, ctrl.signal);
+    // 3. Structured List / Table Web Extraction (e.g. "the 50 states", "all planets", "7 wonders")
+    if (LIST_QUERY_RE.test(question)) {
+      const listRes = await tryFetchStructuredWebList(question, searchQuery, ctrl.signal);
+      if (listRes) {
+        wikiCache.set(key, listRes);
+        return listRes;
+      }
     }
-    if (!res) {
-      res = await fetchWikiSite("en.wikipedia.org", searchQuery, question, maxChars, ctrl.signal);
+
+    // 4. Parallel Multi-Source Web Search: DuckDuckGo Instant Answer + Deep Multi-Page Search
+    const [ddgRes, deepRes] = await Promise.all([
+      fetchDuckDuckGo(searchQuery, ctrl.signal),
+      fetchDeepWebResults(searchQuery, question, maxChars, ctrl.signal),
+    ]);
+
+    let res = deepRes;
+    if (res && ddgRes && ddgRes.text) {
+      if (!res.sources.some((s) => s.url === ddgRes.url)) {
+        res.sources.unshift({ title: `${ddgRes.sourceName}: ${ddgRes.title}`, url: ddgRes.url, snippet: ddgRes.text.slice(0, 140) });
+      }
+      if (ddgRes.text.length > 30 && !res.summary.includes(ddgRes.text.slice(0, 40))) {
+        res.summary = (ddgRes.text.slice(0, 240) + " " + res.summary).slice(0, maxChars);
+      }
+      res.source = `Web Search (${res.sources.length} sources)`;
+    } else if (!res && ddgRes) {
+      res = {
+        source: `Web Search (${ddgRes.sourceName})`,
+        topic: ddgRes.title,
+        summary: ddgRes.text.slice(0, maxChars),
+        sources: [{ title: ddgRes.title, url: ddgRes.url, snippet: ddgRes.text.slice(0, 140) }],
+      };
     }
-    // Relevance guard: verify the Wikipedia title or opening sentence actually matches the user's topic tokens
+
+    // Relevance guard
     if (res && !isFollowup && qToks.length > 0) {
       const titleLow = res.topic.toLowerCase();
-      const firstSentLow = (res.summary.split(/(?<=[.!?])\s+/)[0] || "").toLowerCase();
+      const sumLow = res.summary.toLowerCase();
       const titleHit = qToks.some((t) => titleLow.includes(t) || (t.length > 4 && titleLow.includes(t.slice(0, -1))));
-      const introHits = qToks.filter((t) => firstSentLow.includes(t)).length;
-      if (!titleHit && introHits < Math.min(2, qToks.length)) {
+      const sumHits = qToks.filter((t) => sumLow.includes(t)).length;
+      if (!titleHit && sumHits < Math.min(2, qToks.length)) {
         res = null;
       }
     }
-    // Avoid bogus song/album coincidences for ordinary questions
     if (res && !/\b(song|album|band|singer|music|single|track)\b/i.test(question)) {
       if (/\bis a song\b|\bis a single\b|\bis an album\b/i.test(res.summary) && qToks.length <= 2) {
         res = null;

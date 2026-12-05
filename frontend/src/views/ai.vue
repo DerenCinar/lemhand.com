@@ -10,6 +10,8 @@ import {
   synthesizeMathPythonTool,
 } from '../lemai/py_runner.js'
 import { readUploadedFile } from '../lemai/file_reader.js'
+import { findRelevantDocPassages, isSummaryRequest, summarizeAttachments } from '../lemai/doc_analyzer.js'
+import { detectWritingRequest } from '../lemai/writer_helper.js'
 import {
   INTERNAL_CANVAS_MODEL,
   INTERNAL_PY_MODEL,
@@ -27,7 +29,6 @@ const THINKING_PRESETS = {
 
 const SLASH_COMMANDS = [
   { cmd: '/canvas', mode: 'canvas', label: 'Canvas', desc: 'Build live HTML, CSS & JS webpages', badge: 'HTML/JS' },
-  { cmd: '/write', mode: 'writer', label: 'Writer', desc: 'Write essays, stories, emails & follow a rubric', badge: 'Rubric' },
   { cmd: '/python', mode: 'python', label: 'Python Tool', desc: 'Generate & run a custom Python tool (LemAI-Py)', badge: 'Pyodide' },
   { cmd: '/clear', mode: 'clear', label: 'New Chat', desc: 'Clear conversation and close studio pane', badge: 'Reset' },
 ]
@@ -557,16 +558,26 @@ async function runCanvasGeneration(promptText, myReqId) {
   })
 }
 
-async function runWriterGeneration(promptText, myReqId) {
-  studioMode.value = 'writer'
+let writerInlineMode = false
+
+async function runWriterGeneration(promptText, myReqId, autoSpec = null) {
+  writerInlineMode = Boolean(autoSpec)
+  if (autoSpec) {
+    writerFormat.value = autoSpec.format
+    writerTone.value = autoSpec.tone
+    writerLength.value = autoSpec.length
+    writerRubric.value = autoSpec.rubric.split(' | ').join('\n')
+  } else {
+    studioMode.value = 'writer'
+  }
   writerDoc.value = ''
 
   const idx = messages.value.push({
     id: ++reqCounter,
     role: 'assistant',
-    text: 'Preparing LemAI Writer...',
-    sourceModel: 'LemAI Writer',
-    meta: `LemAI Writer • ${writerFormat.value}`,
+    text: autoSpec ? 'Writing...' : 'Preparing LemAI Writer...',
+    sourceModel: autoSpec ? activeModel.value.name : 'LemAI Writer',
+    meta: autoSpec ? activeModel.value.name : `LemAI Writer • ${writerFormat.value}`,
     streaming: true,
     studioLink: 'writer',
     copied: false,
@@ -575,25 +586,28 @@ async function runWriterGeneration(promptText, myReqId) {
   activeSpecialistSlot = 'writer'
   scrollToBottom()
 
-  const rubricLine = writerRubric.value
-    .split(/\r?\n/)
-    .map((s) => s.replace(/^[-*•\d.)\s]+/, '').trim())
-    .filter(Boolean)
-    .join(' | ') || 'Clear structure | Engaging introduction | Supporting details | Strong conclusion'
+  const rubricLine = autoSpec
+    ? autoSpec.rubric
+    : (writerRubric.value
+      .split(/\r?\n/)
+      .map((s) => s.replace(/^[-*•\d.)\s]+/, '').trim())
+      .filter(Boolean)
+      .join(' | ') || 'Clear structure | Engaging introduction | Supporting details | Strong conclusion')
 
   const cfg = await resolveSecureLoadConfig(INTERNAL_WRITER_MODEL)
-  const prompt =
-    `Format: ${writerFormat.value}\n` +
-    `Tone: ${writerTone.value}\n` +
-    `Length: ${writerLength.value}\n` +
-    `Rubric: ${rubricLine}\n` +
-    `Topic: ${promptText}\n---\n`
+  const prompt = autoSpec
+    ? autoSpec.prompt
+    : (`Format: ${writerFormat.value}\n` +
+      `Tone: ${writerTone.value}\n` +
+      `Length: ${writerLength.value}\n` +
+      `Rubric: ${rubricLine}\n` +
+      `Topic: ${promptText}\n---\n`)
 
   worker?.postMessage({
     type: 'specialistGenerate',
     reqId: myReqId,
     slot: 'writer',
-    label: 'LemAI Writer',
+    label: autoSpec ? activeModel.value.name : 'LemAI Writer',
     cfg,
     prompt,
     stopMarkers: ['===END===', '\nFormat:'],
@@ -603,7 +617,7 @@ async function runWriterGeneration(promptText, myReqId) {
       topK: 40,
       topP: 0.92,
       repetitionPenalty: 1.08,
-      maxTokens: writerLength.value === 'Long' ? 680 : (writerLength.value === 'Short' ? 320 : 520),
+      maxTokens: writerLength.value === 'Long' ? 760 : (writerLength.value === 'Short' ? 360 : 560),
     },
   })
 }
@@ -688,6 +702,23 @@ async function sendMessage(overrideText = null) {
   const myReqId = ++reqCounter
   currentReqId = myReqId
 
+  // Route 0: Uploaded File / Code / PDF Summary (works cleanly for PDFs, docs, code, CSV, JSON!)
+  if (turnAttachments.length && isSummaryRequest(rawText, true)) {
+    const summaryText = summarizeAttachments(turnAttachments)
+    messages.value.push({
+      id: ++reqCounter,
+      role: 'assistant',
+      text: summaryText,
+      meta: `${activeModel.value.name} • File Summary`,
+      streaming: false,
+      copied: false,
+    })
+    chatHistory.push({ role: 'Assistant', text: summaryText })
+    persistCurrentChat()
+    scrollToBottom()
+    return
+  }
+
   // Route 1: LemAI Canvas (/canvas)
   if (modeForTurn === 'canvas') {
     generating.value = true
@@ -695,10 +726,11 @@ async function sendMessage(overrideText = null) {
     return
   }
 
-  // Route 2: LemAI Writer (/write)
-  if (modeForTurn === 'writer') {
+  // Route 2: Built-In LemAI Writer (auto-triggered on essays/stories/reports/emails/rubrics — responds seamlessly as LemAI!)
+  const autoWriteSpec = !modeForTurn && !turnAttachments.length ? detectWritingRequest(rawText) : null
+  if (modeForTurn === 'writer' || autoWriteSpec) {
     generating.value = true
-    await runWriterGeneration(rawText, myReqId)
+    await runWriterGeneration(rawText, myReqId, autoWriteSpec)
     return
   }
 
@@ -812,14 +844,42 @@ async function sendMessage(overrideText = null) {
     }
   }
 
-  // Route 6: Wikipedia + Simple Wikipedia + Wiktionary
+  // Route 6: Uploaded Document Retrieval OR Live Multi-Source Web Search
   let ragInfo = null
-  if (knobRag.value) {
-    const ragChars = THINKING_PRESETS[thinkingLevel.value]?.ragChars || 420
+  if (turnAttachments.length) {
+    const docPassages = findRelevantDocPassages(turnAttachments, rawText, 720)
+    if (docPassages) {
+      ragInfo = {
+        source: `Attached ${turnAttachments.map((a) => a.name).join(', ')}`,
+        topic: turnAttachments[0].name,
+        summary: docPassages,
+      }
+    }
+  } else if (knobRag.value) {
+    const ragChars = Math.max(640, THINKING_PRESETS[thinkingLevel.value]?.ragChars || 640)
     ragInfo = await lookupOnlineFacts(rawText, lastTopic, ragChars)
     if (ragInfo?.topic) lastTopic = ragInfo.topic
   }
   if (currentReqId !== myReqId || !generating.value) return
+
+  // If Web Search extracted a complete structured list/table (e.g. all 50 US states, planets, 7 wonders),
+  // present the complete verified result directly without truncating through a small token budget!
+  if (ragInfo?.directAnswer) {
+    messages.value.push({
+      id: ++reqCounter,
+      role: 'assistant',
+      text: ragInfo.directAnswer,
+      ragInfo,
+      meta: `${activeModel.value.name} • Live Web Search`,
+      streaming: false,
+      copied: false,
+    })
+    chatHistory.push({ role: 'Assistant', text: ragInfo.directAnswer })
+    generating.value = false
+    persistCurrentChat()
+    scrollToBottom()
+    return
+  }
 
   const idx = messages.value.push({
     id: ++reqCounter,
@@ -960,8 +1020,14 @@ onMounted(() => {
       } else if (msg.slot === 'writer') {
         writerDoc.value = msg.text
         if (activeMsgIdx >= 0 && messages.value[activeMsgIdx]) {
-          messages.value[activeMsgIdx].text = `Writing ${writerFormat.value.toLowerCase()} in Writer pane (${msg.tokens} tokens)...`
-          messages.value[activeMsgIdx].meta = `LemAI Writer • ${msg.tokPerSec.toFixed(1)} tok/s`
+          if (writerInlineMode) {
+            messages.value[activeMsgIdx].text = msg.text
+            messages.value[activeMsgIdx].meta = `${activeModel.value.name} • ${msg.tokPerSec.toFixed(1)} tok/s`
+            scrollToBottom()
+          } else {
+            messages.value[activeMsgIdx].text = `Writing ${writerFormat.value.toLowerCase()} in Writer pane (${msg.tokens} tokens)...`
+            messages.value[activeMsgIdx].meta = `LemAI Writer • ${msg.tokPerSec.toFixed(1)} tok/s`
+          }
         }
       }
       return
@@ -979,14 +1045,20 @@ onMounted(() => {
           : `Built "${canvasTitle.value}" in the Canvas preview pane! Switch between Preview and Code on the right, or ask me to tweak anything.`
         finishGeneration(summary, msg.tokens, msg.tokPerSec)
       } else if (msg.slot === 'writer') {
-        writerDoc.value = (msg.text || '').trim()
-        const metCount = rubricChecklist.value.filter((r) => r.met).length
-        const totRub = rubricChecklist.value.length
-        const rubNote = totRub > 0 ? ` (${metCount}/${totRub} rubric criteria checked)` : ''
-        const summary = msg.stopped
-          ? 'Stopped Writer generation.'
-          : `Drafted your ${writerFormat.value.toLowerCase()} (${writerWordCount.value} words)${rubNote} in the Writer pane on the right! You can edit it directly, tweak the rubric, or download it.`
-        finishGeneration(summary, msg.tokens, msg.tokPerSec)
+        const finalDoc = (msg.text || '').trim()
+        writerDoc.value = finalDoc
+        if (writerInlineMode) {
+          writerInlineMode = false
+          finishGeneration(finalDoc || '(stopped)', msg.tokens, msg.tokPerSec)
+        } else {
+          const metCount = rubricChecklist.value.filter((r) => r.met).length
+          const totRub = rubricChecklist.value.length
+          const rubNote = totRub > 0 ? ` (${metCount}/${totRub} rubric criteria checked)` : ''
+          const summary = msg.stopped
+            ? 'Stopped Writer generation.'
+            : `Drafted your ${writerFormat.value.toLowerCase()} (${writerWordCount.value} words)${rubNote} in the Writer pane on the right! You can edit it directly, tweak the rubric, or download it.`
+          finishGeneration(summary, msg.tokens, msg.tokPerSec)
+        }
       }
       return
     }
@@ -1278,8 +1350,20 @@ onUnmounted(() => {
                   </details>
 
                   <details v-if="msg.ragInfo" class="rag-details">
-                    <summary>Checked {{ msg.ragInfo.source }}</summary>
+                    <summary>Searched {{ msg.ragInfo.source }}</summary>
                     <p>{{ msg.ragInfo.summary }}</p>
+                    <div v-if="msg.ragInfo.sources && msg.ragInfo.sources.length" class="web-sources">
+                      <a
+                        v-for="(src, si) in msg.ragInfo.sources"
+                        :key="si"
+                        :href="src.url"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="web-src-link"
+                      >
+                        ↗ {{ src.title }}
+                      </a>
+                    </div>
                   </details>
 
                   <div class="bubble" :class="{ streaming: msg.streaming }">{{ msg.text }}</div>
@@ -1360,14 +1444,10 @@ onUnmounted(() => {
 
                 <div class="pop-divider"></div>
                 <div class="pop-section-title">Tools</div>
-                <div class="tool-quick-grid">
+                <div class="tool-quick-grid tool-two-col">
                   <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'canvas' }" @click="activateToolMode('canvas')">
                     <strong>Canvas</strong>
                     <small>Webpages</small>
-                  </button>
-                  <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'writer' }" @click="activateToolMode('writer')">
-                    <strong>Writer</strong>
-                    <small>Essays</small>
                   </button>
                   <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'python' }" @click="activateToolMode('python')">
                     <strong>Python</strong>
@@ -2374,6 +2454,21 @@ onUnmounted(() => {
 }
 .rag-details summary { cursor: pointer; font-weight: 600; color: var(--accent-bright); list-style: none; }
 .rag-details p { margin: 6px 0 2px !important; line-height: 1.45; color: var(--text); }
+.web-sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.web-src-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px !important;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--accent-bright) !important;
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none !important;
+}
+.web-src-link:hover { background: var(--accent-soft); }
+.tool-quick-grid.tool-two-col { grid-template-columns: repeat(2, 1fr); }
 
 .py-code {
   margin: 8px 0 2px !important;

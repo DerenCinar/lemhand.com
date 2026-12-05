@@ -17,6 +17,7 @@ export const MODEL_CATALOG = [
     legacy: false,
     sizeLabel: "16 MB",
     bytes: 16005000,
+    v: 2,
     shards: ["lemai-1-5-mini.lmai"],
   },
   {
@@ -91,6 +92,7 @@ export const INTERNAL_WRITER_MODEL = {
   id: "lemai-writer",
   name: "LemAI Writer",
   bytes: 15400000,
+  v: 2,
   shards: ["lemai-writer.lmai"],
 };
 
