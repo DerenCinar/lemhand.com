@@ -3,6 +3,7 @@
 // Supports gated /api/session + /api/vault when deployed on Vercel, with encrypted vault fallback.
 
 const GATEWAY_BASE = "https://lemai.vercel.app";
+const USE_GATEWAY = false; // Flip to true once /api/session & /api/vault are deployed on lemai.vercel.app
 const VAULT_CDN = "https://8freaqkpetmtpicb.public.blob.vercel-storage.com/vault";
 
 // Assembled key derivation parts (split across non-adjacent runtime transforms;
@@ -59,6 +60,7 @@ async function unmaskSessionKey(ticket, b64Km) {
 }
 
 async function fetchGatewaySession() {
+  if (!USE_GATEWAY) return null;
   if (cachedSession && Date.now() < cachedSession.exp - 30000) {
     return cachedSession;
   }

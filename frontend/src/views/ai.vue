@@ -717,6 +717,7 @@ onUnmounted(() => {
 
   position: fixed;
   inset: 0;
+  z-index: 9999;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -724,6 +725,35 @@ onUnmounted(() => {
   color: var(--text);
   font-family: "Instrument Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
+}
+
+/* Isolate completely from global Ubuntu Vanilla Framework margins/padding/min-heights */
+.lemai-root *,
+.lemai-root *::before,
+.lemai-root *::after {
+  box-sizing: border-box;
+}
+
+.lemai-root button,
+.lemai-root a,
+.lemai-root textarea,
+.lemai-root input,
+.lemai-root label,
+.lemai-root h1,
+.lemai-root p,
+.lemai-root pre,
+.lemai-root details,
+.lemai-root summary {
+  margin: 0;
+  min-height: 0;
+  min-width: 0;
+  max-width: none;
+  box-shadow: none;
+}
+
+.lemai-root button {
+  border-radius: 0;
+  line-height: 1.2;
 }
 
 .lemai-root[data-lemai-theme="light"] {
@@ -852,15 +882,19 @@ onUnmounted(() => {
 .ghost-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
+  height: 32px;
   border: 1px solid var(--border);
-  background: transparent;
+  background: color-mix(in srgb, var(--bg-pill) 75%, transparent);
   color: var(--text-muted);
-  border-radius: 999px;
-  padding: 6px 13px;
+  border-radius: 999px !important;
+  padding: 0 13px;
+  margin: 0 !important;
   font-family: inherit;
   font-size: 12.5px;
   font-weight: 500;
+  line-height: 1;
   cursor: pointer;
   text-decoration: none;
   transition: background 0.15s, color 0.15s, border-color 0.15s;
@@ -958,27 +992,29 @@ onUnmounted(() => {
   gap: 4px;
   width: 100%;
   max-width: 580px;
-  margin: 20px auto 0;
+  margin: 18px auto 0;
 }
 
 .suggest-row {
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  border: none;
-  background: transparent;
+  border: none !important;
+  background: transparent !important;
   color: var(--text-muted);
   font-family: inherit;
   font-size: 13.5px;
+  line-height: 1.35;
   padding: 7px 12px;
-  border-radius: 10px;
+  margin: 0 !important;
+  border-radius: 10px !important;
   cursor: pointer;
   text-align: left;
   transition: background 0.14s, color 0.14s;
 }
 
 .suggest-row:hover {
-  background: var(--accent-soft);
+  background: var(--accent-soft) !important;
   color: var(--text);
 }
 
@@ -1134,14 +1170,15 @@ onUnmounted(() => {
 }
 
 .copy-btn {
-  border: none;
+  border: none !important;
   background: transparent;
   color: var(--text-muted);
   font-family: inherit;
   font-size: 11.5px;
   cursor: pointer;
-  padding: 2px 7px;
-  border-radius: 6px;
+  padding: 2px 7px !important;
+  margin: 0 !important;
+  border-radius: 6px !important;
 }
 
 .copy-btn:hover {
@@ -1168,7 +1205,7 @@ onUnmounted(() => {
 
 .composer-pill {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: 8px;
   padding: 8px 10px 8px 12px;
   border-radius: 28px;
@@ -1186,8 +1223,10 @@ onUnmounted(() => {
 .plus-btn {
   width: 36px;
   height: 36px;
-  border-radius: 50%;
-  border: none;
+  padding: 0 !important;
+  margin: 0 !important;
+  border-radius: 50% !important;
+  border: none !important;
   background: transparent;
   color: var(--text-muted);
   display: grid;
@@ -1204,17 +1243,20 @@ onUnmounted(() => {
 .composer-input {
   flex: 1;
   min-width: 0;
-  border: none;
-  outline: none;
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
   resize: none;
-  background: transparent;
-  color: var(--text);
+  background: transparent !important;
+  color: var(--text) !important;
   font-family: inherit;
   font-size: 15px;
   line-height: 1.45;
-  padding: 6px 4px;
+  padding: 6px 4px !important;
+  margin: 0 !important;
   max-height: 150px;
-  min-height: 34px;
+  min-height: 34px !important;
+  height: 34px;
 }
 
 .composer-input::placeholder {
@@ -1226,14 +1268,16 @@ onUnmounted(() => {
   align-items: center;
   gap: 5px;
   height: 36px;
-  padding: 0 12px;
-  border-radius: 999px;
+  padding: 0 12px !important;
+  margin: 0 !important;
+  border-radius: 999px !important;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text);
   font-family: inherit;
   font-size: 13px;
   font-weight: 600;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
@@ -1247,15 +1291,17 @@ onUnmounted(() => {
 .send-btn {
   width: 36px;
   height: 36px;
-  border-radius: 50%;
-  border: none;
+  padding: 0 !important;
+  margin: 0 !important;
+  border-radius: 50% !important;
+  border: none !important;
   background: linear-gradient(135deg, #4ade80, #16a34a);
   color: #052e16;
   display: grid;
   place-items: center;
   cursor: pointer;
   flex-shrink: 0;
-  box-shadow: 0 0 14px var(--accent-glow);
+  box-shadow: 0 0 14px var(--accent-glow) !important;
 }
 
 .send-btn:disabled {
@@ -1295,9 +1341,10 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 10px;
-  border-radius: 12px;
-  border: none;
+  padding: 9px 10px !important;
+  margin: 0 !important;
+  border-radius: 12px !important;
+  border: none !important;
   background: transparent;
   color: var(--text);
   font-family: inherit;
@@ -1363,21 +1410,22 @@ onUnmounted(() => {
 }
 
 .think-pill {
-  border: none;
+  border: none !important;
   background: transparent;
   color: var(--text-muted);
   font-family: inherit;
   font-size: 11.5px;
   font-weight: 600;
-  padding: 4px 9px;
-  border-radius: 999px;
+  padding: 4px 9px !important;
+  margin: 0 !important;
+  border-radius: 999px !important;
   cursor: pointer;
 }
 
 .think-pill.active {
   background: var(--accent-soft);
   color: var(--accent-bright);
-  box-shadow: inset 0 0 0 1px var(--border-strong);
+  box-shadow: inset 0 0 0 1px var(--border-strong) !important;
 }
 
 .knobs-popover {
@@ -1421,6 +1469,10 @@ onUnmounted(() => {
 
 .knob-row input[type="range"] {
   width: 100%;
+  height: auto;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
   accent-color: var(--accent);
 }
 
@@ -1429,11 +1481,17 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   font-size: 12.5px;
-  margin-top: 6px;
+  margin-top: 6px !important;
+  padding: 0 !important;
   cursor: pointer;
 }
 
 .knob-check input {
+  position: static !important;
+  opacity: 1 !important;
+  width: 15px !important;
+  height: 15px !important;
+  margin: 0 !important;
   accent-color: var(--accent);
 }
 
