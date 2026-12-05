@@ -1,11 +1,12 @@
-// Web Worker for LemAI browser inference — supports both local models and encrypted .lmai vaults,
-// plus an internal-only Python tool-maker model (LemAI-Py) that users never chat with directly.
+// Web Worker for LemAI browser inference — supports main chat models, encrypted .lmai vaults,
+// internal Python tool-maker (LemAI-Py), and streaming specialist models (LemAI Canvas & LemAI Writer).
 import { GPT, sample } from "./gpt.js";
 
 let model = null;
 let loadedKey = "";
 let pyModel = null;
 let pyLoadedKey = "";
+const specialists = new Map(); // slot -> { key, instance }
 let stopRequested = false;
 
 const yieldEventLoop = () => new Promise((r) => setTimeout(r, 0));
@@ -64,7 +65,7 @@ self.onmessage = async (ev) => {
       const { reqId, task, pyCfg } = msg;
       const key = pyCfg.vault ? `vault:${pyCfg.id}:${(pyCfg.shards || []).join(",")}` : `raw:${pyCfg.base}`;
       if (!pyModel || pyLoadedKey !== key) {
-        self.postMessage({ type: "pyStatus", reqId, text: "Loading internal Python tool-maker (5.3 MB)..." });
+        self.postMessage({ type: "pyStatus", reqId, text: "Loading internal Python tool-maker (5.4 MB)..." });
         pyModel = await loadAnyModel(pyCfg, (loaded, total) => {
           const pct = Math.min(99, Math.round((loaded / Math.max(1, total)) * 100));
           self.postMessage({ type: "pyStatus", reqId, text: `Loading Python tool-maker (${pct}%)...` });
@@ -102,6 +103,138 @@ self.onmessage = async (ev) => {
       self.postMessage({ type: "pyToolDone", reqId, code, stopped: stopRequested });
     } catch (err) {
       self.postMessage({ type: "pyToolError", reqId: msg.reqId, message: String(err?.message || err) });
+    }
+    return;
+  }
+
+  // Specialist streaming generation for LemAI Canvas (/canvas) and LemAI Writer (/write)
+  if (msg.type === "specialistGenerate") {
+    stopRequested = false;
+    try {
+      const { reqId, slot, label, cfg, prompt, stopMarkers = [], includeStopMarker = false, params = {} } = msg;
+      const key = cfg.vault ? `vault:${cfg.id}:${(cfg.shards || []).join(",")}` : `raw:${cfg.base}`;
+      let entry = specialists.get(slot);
+      if (!entry || entry.key !== key) {
+        self.postMessage({
+          type: "specialistStatus",
+          reqId,
+          slot,
+          text: `Loading ${label} (${((cfg.estBytes || 15e6) / 1e6).toFixed(0)} MB)...`,
+          pct: 2,
+        });
+        const inst = await loadAnyModel(cfg, (loaded, total) => {
+          const pct = Math.min(99, Math.round((loaded / Math.max(1, total)) * 100));
+          self.postMessage({
+            type: "specialistStatus",
+            reqId,
+            slot,
+            text: pct >= 99 ? `Decrypting ${label}...` : `Loading ${label}: ${(loaded / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB (${pct}%)`,
+            pct,
+          });
+        });
+        entry = { key, instance: inst };
+        specialists.set(slot, entry);
+      }
+      if (stopRequested) {
+        self.postMessage({ type: "specialistDone", reqId, slot, text: "", stopped: true, tokens: 0, tokPerSec: 0 });
+        return;
+      }
+
+      const sp = entry.instance;
+      const maxTokens = Math.max(32, Math.min(900, Number(params.maxTokens ?? 650)));
+      const temperature = Number(params.temperature ?? 0.35);
+      const topK = Number(params.topK ?? 35);
+      const topP = Number(params.topP ?? 0.92);
+      const repetitionPenalty = Number(params.repetitionPenalty ?? 1.06);
+
+      sp.reset();
+      const promptIds = sp.tokenizer.encode(prompt);
+      const maxPrompt = Math.max(1, sp.cfg.block_size - 32);
+      const trimmed = promptIds.length > maxPrompt ? promptIds.slice(promptIds.length - maxPrompt) : promptIds;
+
+      self.postMessage({ type: "specialistStatus", reqId, slot, text: `${label} is generating...`, pct: 100 });
+
+      let logits;
+      for (let i = 0; i < trimmed.length; i++) {
+        if (i > 0 && i % 12 === 0) await yieldEventLoop();
+        if (stopRequested) {
+          self.postMessage({ type: "specialistDone", reqId, slot, text: "", stopped: true, tokens: 0, tokPerSec: 0 });
+          return;
+        }
+        logits = sp.step(trimmed[i], false).logits;
+      }
+
+      const genIds = [];
+      let fullText = "";
+      const t0 = performance.now();
+
+      for (let step = 0; step < maxTokens; step++) {
+        await yieldEventLoop();
+        if (stopRequested) break;
+        const picked = sample(logits, genIds.slice(-128), {
+          temperature,
+          topK,
+          topP,
+          repetitionPenalty,
+        });
+        const tokId = picked.id;
+        if (tokId < 0) break;
+        genIds.push(tokId);
+        fullText += sp.tokenizer.decode([tokId]);
+
+        let hitMarker = null;
+        for (const mk of stopMarkers) {
+          if (fullText.includes(mk)) {
+            hitMarker = mk;
+            break;
+          }
+        }
+        if (hitMarker) {
+          const clean = includeStopMarker
+            ? fullText.split(hitMarker)[0] + hitMarker
+            : fullText.split(hitMarker)[0];
+          const elapsed = Math.max(0.001, (performance.now() - t0) / 1000);
+          self.postMessage({
+            type: "specialistDone",
+            reqId,
+            slot,
+            text: clean.trim(),
+            stopped: false,
+            tokens: genIds.length,
+            tokPerSec: genIds.length / elapsed,
+          });
+          return;
+        }
+
+        if (step % 2 === 0) {
+          const elapsed = Math.max(0.001, (performance.now() - t0) / 1000);
+          self.postMessage({
+            type: "specialistToken",
+            reqId,
+            slot,
+            text: fullText,
+            tokens: genIds.length,
+            tokPerSec: genIds.length / elapsed,
+          });
+        }
+
+        if (step + 1 < maxTokens && !stopRequested) {
+          logits = sp.step(tokId, false).logits;
+        }
+      }
+
+      const elapsed = Math.max(0.001, (performance.now() - t0) / 1000);
+      self.postMessage({
+        type: "specialistDone",
+        reqId,
+        slot,
+        text: fullText.trim(),
+        stopped: stopRequested,
+        tokens: genIds.length,
+        tokPerSec: genIds.length / elapsed,
+      });
+    } catch (err) {
+      self.postMessage({ type: "specialistError", reqId: msg.reqId, slot: msg.slot, message: String(err?.message || err) });
     }
     return;
   }

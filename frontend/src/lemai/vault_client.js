@@ -6,8 +6,6 @@ const GATEWAY_BASE = "https://lemai.vercel.app";
 const USE_GATEWAY = false; // Flip to true once /api/session & /api/vault are deployed on lemai.vercel.app
 const VAULT_CDN = "https://8freaqkpetmtpicb.public.blob.vercel-storage.com/vault";
 
-// Assembled key derivation parts (split across non-adjacent runtime transforms;
-// replaced automatically by ephemeral server ticket material once /api/session is deployed!)
 const _kParts = ["LH-2026-", "LemAI-", "Vault-Key-", "94a7e3c1b8f2"];
 
 export const MODEL_CATALOG = [
@@ -37,11 +35,26 @@ export const MODEL_CATALOG = [
   },
 ];
 
-// Strictly internal Python tool-maker model (never shown in the user's model picker)
+// Internal specialist tool models (loaded lazily when /canvas, /write, or /python is used)
 export const INTERNAL_PY_MODEL = {
   id: "lemai-py",
+  name: "LemAI-Py",
   bytes: 5460000,
   shards: ["lemai-py.lmai"],
+};
+
+export const INTERNAL_CANVAS_MODEL = {
+  id: "lemai-canvas",
+  name: "LemAI Canvas",
+  bytes: 15200000,
+  shards: ["lemai-canvas.lmai"],
+};
+
+export const INTERNAL_WRITER_MODEL = {
+  id: "lemai-writer",
+  name: "LemAI Writer",
+  bytes: 15400000,
+  shards: ["lemai-writer.lmai"],
 };
 
 let cachedSession = null;
@@ -93,7 +106,6 @@ export async function resolveSecureLoadConfig(modelEntry) {
       ),
     };
   }
-  // Direct AES-256-GCM encrypted vault fallback (still zero plaintext JSON/weights on wire)
   return {
     id: modelEntry.id,
     vault: true,
