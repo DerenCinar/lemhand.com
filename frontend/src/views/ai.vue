@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { RouterLink } from 'vue-router'
+import lemaiLogo from '../assets/lemai-logo.png'
 import { lookupOnlineFacts, tryFetchWeather, trySolveMath } from '../lemai/tools.js'
 import {
   extractPythonToolCode,
@@ -41,6 +42,22 @@ const theme = ref(localStorage.getItem('lemai_theme') || 'dark')
 const isLanding = ref(true)
 const showPlusMenu = ref(false)
 const showModels = ref(false)
+const activeRailPanel = ref(null) // null | 'search' | 'apps' | 'settings'
+const searchQuery = ref('')
+const searchInputRef = ref(null)
+
+// Saved chat history for sidebar Search & switching
+const CHATS_KEY = 'lemai_saved_chats_v1'
+function loadSavedChatsFromStorage() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CHATS_KEY) || '[]')
+    return Array.isArray(raw) ? raw : []
+  } catch {
+    return []
+  }
+}
+const savedChats = ref(loadSavedChatsFromStorage())
+let currentChatId = `chat_${Date.now()}`
 
 // Slash command & tool mode state
 const activeMode = ref(null) // null | 'canvas' | 'writer' | 'python'
@@ -158,11 +175,24 @@ const rubricChecklist = computed(() => {
   })
 })
 
+const activeModelShortName = computed(() => {
+  return String(activeModel.value?.name || '1.5 Mini').replace(/^LemAI\s+/i, '')
+})
+
+const filteredSavedChats = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  if (!q) return savedChats.value
+  return savedChats.value.filter((c) => {
+    if ((c.title || '').toLowerCase().includes(q)) return true
+    return (c.messages || []).some((m) => (m.text || '').toLowerCase().includes(q))
+  })
+})
+
 const placeholderText = computed(() => {
-  if (activeMode.value === 'canvas') return 'Describe a webpage or tweak to build in Canvas...'
-  if (activeMode.value === 'writer') return 'Describe the essay, story, email, or topic to write...'
-  if (activeMode.value === 'python') return 'Describe a calculation or algorithm for LemAI-Py...'
-  return 'Ask Lemmy anything... (type / for tools)'
+  if (activeMode.value === 'canvas') return 'Describe a webpage to build in Canvas...'
+  if (activeMode.value === 'writer') return 'Describe what to write in Writer...'
+  if (activeMode.value === 'python') return 'Describe a Python tool or calculation...'
+  return 'Ask LemAI'
 })
 
 function scrollToBottom() {
@@ -191,6 +221,82 @@ function setThinking(level) {
 function closePopovers() {
   showPlusMenu.value = false
   showModels.value = false
+  activeRailPanel.value = null
+}
+
+function toggleRailPanel(panel) {
+  showPlusMenu.value = false
+  showModels.value = false
+  activeRailPanel.value = activeRailPanel.value === panel ? null : panel
+  if (activeRailPanel.value === 'search') {
+    nextTick(() => searchInputRef.value?.focus())
+  }
+}
+
+function persistCurrentChat() {
+  if (!messages.value.length) return
+  const firstUser = messages.value.find((m) => m.role === 'user')
+  const title = (firstUser?.text || 'New Chat').replace(/^\[(?:CANVAS|WRITER|PYTHON)\]\s*/i, '').slice(0, 56)
+  const snapshot = {
+    id: currentChatId,
+    title: title || 'New Chat',
+    updatedAt: Date.now(),
+    messages: messages.value.map((m) => ({
+      id: m.id,
+      role: m.role,
+      text: m.text,
+      meta: m.meta || '',
+      sourceModel: m.sourceModel || '',
+      pyCode: m.pyCode || null,
+      ragInfo: m.ragInfo || null,
+      studioLink: m.studioLink || null,
+      streaming: false,
+      copied: false,
+    })),
+    canvasHtml: canvasHtml.value,
+    canvasTitle: canvasTitle.value,
+    writerDoc: writerDoc.value,
+  }
+  const rest = savedChats.value.filter((c) => c.id !== currentChatId)
+  savedChats.value = [snapshot, ...rest].slice(0, 30)
+  try {
+    localStorage.setItem(CHATS_KEY, JSON.stringify(savedChats.value))
+  } catch { /* ignore quota */ }
+}
+
+function loadSavedChat(chat) {
+  if (!chat) return
+  if (generating.value) {
+    worker?.postMessage({ type: 'stop' })
+    currentReqId = ++reqCounter
+    generating.value = false
+  }
+  persistCurrentChat()
+  currentChatId = chat.id
+  messages.value = (chat.messages || []).map((m) => ({ ...m, streaming: false, copied: false }))
+  chatHistory = messages.value.map((m) => ({ role: m.role === 'user' ? 'User' : 'Assistant', text: m.text }))
+  canvasHtml.value = chat.canvasHtml || ''
+  canvasTitle.value = chat.canvasTitle || 'LemAI Canvas'
+  writerDoc.value = chat.writerDoc || ''
+  studioMode.value = null
+  activeMode.value = null
+  isLanding.value = messages.value.length === 0
+  activeRailPanel.value = null
+  scrollToBottom()
+}
+
+function deleteSavedChat(id) {
+  savedChats.value = savedChats.value.filter((c) => c.id !== id)
+  try {
+    localStorage.setItem(CHATS_KEY, JSON.stringify(savedChats.value))
+  } catch { /* ignore */ }
+}
+
+function clearAllSavedChats() {
+  savedChats.value = []
+  try {
+    localStorage.removeItem(CHATS_KEY)
+  } catch { /* ignore */ }
 }
 
 function activateToolMode(mode) {
@@ -261,6 +367,7 @@ function finishGeneration(finalText, tokens, tokPerSec, isError = false) {
   activeMsgIdx = -1
   activeSpecialistSlot = null
   generating.value = false
+  persistCurrentChat()
   scrollToBottom()
 }
 
@@ -316,12 +423,15 @@ function newChat() {
     currentReqId = ++reqCounter
     generating.value = false
   }
+  persistCurrentChat()
+  currentChatId = `chat_${Date.now()}`
   chatHistory = []
   lastTopic = ''
   messages.value = []
   activeMsgIdx = -1
   activeMode.value = null
   studioMode.value = null
+  activeRailPanel.value = null
   canvasHtml.value = ''
   writerDoc.value = ''
   isLanding.value = true
@@ -838,328 +948,426 @@ onUnmounted(() => {
 
 <template>
   <div class="lemai-root" :class="{ 'is-landing': isLanding, 'has-studio': Boolean(studioMode) }" :data-lemai-theme="theme">
-    <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark" aria-hidden="true">
-          <svg class="pixel-mascot" viewBox="0 0 16 16" shape-rendering="crispEdges">
-            <rect x="7" y="1" width="2" height="1" fill="#15803d"/>
-            <rect x="9" y="1" width="2" height="1" fill="#86efac"/>
-            <rect x="8" y="2" width="2" height="1" fill="#4ade80"/>
-            <rect x="5" y="3" width="6" height="1" fill="#4ade80"/>
-            <rect x="4" y="4" width="8" height="1" fill="#4ade80"/>
-            <rect x="3" y="5" width="10" height="6" fill="#22c55e"/>
-            <rect x="4" y="5" width="3" height="1" fill="#86efac"/>
-            <rect x="2" y="7" width="1" height="2" fill="#22c55e"/>
-            <rect x="13" y="7" width="1" height="2" fill="#22c55e"/>
-            <rect x="4" y="11" width="8" height="1" fill="#16a34a"/>
-            <rect x="5" y="12" width="6" height="1" fill="#15803d"/>
-            <g class="mascot-eyes">
-              <rect x="5" y="7" width="2" height="2" fill="#052e16"/>
-              <rect x="9" y="7" width="2" height="2" fill="#052e16"/>
-            </g>
-            <rect x="4" y="9" width="1" height="1" fill="#86efac"/>
-            <rect x="11" y="9" width="1" height="1" fill="#86efac"/>
-            <rect x="7" y="9" width="2" height="1" fill="#052e16"/>
-            <rect x="5" y="13" width="2" height="2" fill="#16a34a"/>
-            <rect x="9" y="13" width="2" height="2" fill="#16a34a"/>
-          </svg>
-        </div>
-        <div class="brand-title">
-          <strong>LemAI</strong>
-          <span>by LemHand</span>
-        </div>
-      </div>
+    <!-- LEFT VERTICAL SIDEBAR RAIL (matches mockup) -->
+    <aside class="sidebar-rail" @click.stop>
+      <div class="rail-top">
+        <button type="button" class="rail-logo-btn" title="LemAI — New Chat" @click="newChat">
+          <img :src="lemaiLogo" alt="LemAI" class="rail-logo" />
+        </button>
 
-      <div class="top-actions">
-        <button type="button" class="ghost-btn" :class="{ 'is-active': studioMode === 'canvas' }" @click="activateToolMode('canvas')">Canvas</button>
-        <button type="button" class="ghost-btn" :class="{ 'is-active': studioMode === 'writer' }" @click="activateToolMode('writer')">Writer</button>
-        <RouterLink to="/" class="ghost-btn">← LemHand</RouterLink>
-        <button type="button" class="ghost-btn" @click="newChat">New Chat</button>
-        <button type="button" class="ghost-btn" @click="toggleTheme">
-          {{ theme === 'dark' ? 'Light' : 'Dark' }}
+        <div class="rail-divider" aria-hidden="true"></div>
+
+        <!-- New Chat (speech bubble + plus) -->
+        <button
+          type="button"
+          class="rail-icon-btn"
+          title="New Chat"
+          @click="newChat"
+        >
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 4H6a3 3 0 0 0-3 3v8a3 3 0 0 0 3 3h1.5v3l3.5-3H18a3 3 0 0 0 3-3v-3"/>
+            <circle cx="17.5" cy="6.5" r="4"/>
+            <line x1="17.5" y1="4.7" x2="17.5" y2="8.3"/>
+            <line x1="15.7" y1="6.5" x2="19.3" y2="6.5"/>
+          </svg>
+        </button>
+
+        <!-- Search Chats -->
+        <button
+          type="button"
+          class="rail-icon-btn"
+          :class="{ active: activeRailPanel === 'search' }"
+          title="Search Chats"
+          @click="toggleRailPanel('search')"
+        >
+          <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="7"/>
+            <line x1="20" y1="20" x2="16.2" y2="16.2"/>
+          </svg>
+        </button>
+
+        <!-- Apps / Tools Grid (Canvas, Writer, Python) -->
+        <button
+          type="button"
+          class="rail-icon-btn"
+          :class="{ active: activeRailPanel === 'apps' || Boolean(studioMode) }"
+          title="LemAI Tools (Canvas, Writer, Python)"
+          @click="toggleRailPanel('apps')"
+        >
+          <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3.5" y="3.5" width="7" height="7" rx="1.4"/>
+            <rect x="13.5" y="3.5" width="7" height="7" rx="1.4"/>
+            <rect x="3.5" y="13.5" width="7" height="7" rx="1.4"/>
+            <rect x="13.5" y="13.5" width="7" height="7" rx="1.4"/>
+          </svg>
         </button>
       </div>
-    </header>
 
-    <div v-if="loadVisible" class="load-bar" role="status" aria-live="polite">
-      <span>{{ loadText }}</span>
-      <div class="progress-track">
-        <div class="progress-fill" :style="{ width: loadPct + '%' }"></div>
+      <div class="rail-bottom">
+        <!-- Settings Gear -->
+        <button
+          type="button"
+          class="rail-icon-btn"
+          :class="{ active: activeRailPanel === 'settings' }"
+          title="Settings & Generation Knobs"
+          @click="toggleRailPanel('settings')"
+        >
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3.2"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
       </div>
+    </aside>
+
+    <!-- SIDEBAR SLIDE-OUT DRAWER: SEARCH / APPS / SETTINGS -->
+    <div v-if="activeRailPanel" class="rail-drawer" :class="'drawer-' + activeRailPanel" @click.stop>
+      <template v-if="activeRailPanel === 'search'">
+        <div class="drawer-head">
+          <strong>Search Chats</strong>
+          <button type="button" class="copy-btn" @click="activeRailPanel = null">×</button>
+        </div>
+        <input
+          ref="searchInputRef"
+          v-model="searchQuery"
+          type="text"
+          class="drawer-search-input"
+          placeholder="Search past conversations..."
+        />
+        <div class="drawer-list">
+          <div v-if="!filteredSavedChats.length" class="drawer-empty">
+            {{ savedChats.length ? 'No matching chats found.' : 'Your recent chats will appear here.' }}
+          </div>
+          <div
+            v-for="c in filteredSavedChats"
+            :key="c.id"
+            class="chat-history-row"
+            :class="{ current: c.id === currentChatId }"
+            @click="loadSavedChat(c)"
+          >
+            <div class="chat-history-info">
+              <strong>{{ c.title }}</strong>
+              <small>{{ (c.messages || []).length }} messages</small>
+            </div>
+            <button type="button" class="chat-del-btn" title="Delete chat" @click.stop="deleteSavedChat(c.id)">×</button>
+          </div>
+        </div>
+      </template>
+
+      <template v-else-if="activeRailPanel === 'apps'">
+        <div class="drawer-head">
+          <strong>LemAI Apps &amp; Tools</strong>
+          <button type="button" class="copy-btn" @click="activeRailPanel = null">×</button>
+        </div>
+        <div class="drawer-apps-list">
+          <button type="button" class="app-card-btn" :class="{ active: activeMode === 'canvas' || studioMode === 'canvas' }" @click="activateToolMode('canvas')">
+            <span class="app-card-tag canvas">HTML / CSS / JS</span>
+            <strong>LemAI Canvas</strong>
+            <small>Build interactive webpages &amp; apps live in split-screen (/canvas)</small>
+          </button>
+          <button type="button" class="app-card-btn" :class="{ active: activeMode === 'writer' || studioMode === 'writer' }" @click="activateToolMode('writer')">
+            <span class="app-card-tag writer">Rubric + Essay</span>
+            <strong>LemAI Writer</strong>
+            <small>Draft essays, stories, reports &amp; emails following a rubric (/write)</small>
+          </button>
+          <button type="button" class="app-card-btn" :class="{ active: activeMode === 'python' }" @click="activateToolMode('python')">
+            <span class="app-card-tag python">Pyodide Sandbox</span>
+            <strong>LemAI-Py Tool Maker</strong>
+            <small>Write &amp; run custom Python scripts directly in your browser (/python)</small>
+          </button>
+        </div>
+      </template>
+
+      <template v-else-if="activeRailPanel === 'settings'">
+        <div class="drawer-head">
+          <strong>Settings</strong>
+          <button type="button" class="copy-btn" @click="activeRailPanel = null">×</button>
+        </div>
+
+        <div class="setting-row">
+          <span>Appearance</span>
+          <div class="think-pills">
+            <button type="button" class="think-pill" :class="{ active: theme === 'dark' }" @click="theme = 'dark'; localStorage.setItem('lemai_theme', 'dark')">Dark</button>
+            <button type="button" class="think-pill" :class="{ active: theme === 'light' }" @click="theme = 'light'; localStorage.setItem('lemai_theme', 'light')">Light</button>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <span>Thinking Level</span>
+          <div class="think-pills">
+            <button type="button" class="think-pill" :class="{ active: thinkingLevel === 'low' }" @click="setThinking('low')">Low</button>
+            <button type="button" class="think-pill" :class="{ active: thinkingLevel === 'medium' }" @click="setThinking('medium')">Med</button>
+            <button type="button" class="think-pill" :class="{ active: thinkingLevel === 'high' }" @click="setThinking('high')">High</button>
+          </div>
+        </div>
+
+        <div class="pop-divider"></div>
+
+        <div class="knob-row">
+          <div class="knob-row-top"><span>Creativity (Temperature)</span><output>{{ Number(knobTemp).toFixed(2) }}</output></div>
+          <input v-model.number="knobTemp" type="range" min="0" max="1.4" step="0.05">
+        </div>
+        <div class="knob-row">
+          <div class="knob-row-top"><span>Top-k</span><output>{{ knobTopK === 0 ? 'Off' : knobTopK }}</output></div>
+          <input v-model.number="knobTopK" type="range" min="0" max="100" step="1">
+        </div>
+        <div class="knob-row">
+          <div class="knob-row-top"><span>Top-p</span><output>{{ Number(knobTopP).toFixed(2) }}</output></div>
+          <input v-model.number="knobTopP" type="range" min="0.5" max="1" step="0.01">
+        </div>
+        <div class="knob-row">
+          <div class="knob-row-top"><span>Repetition Penalty</span><output>{{ Number(knobRep).toFixed(2) }}</output></div>
+          <input v-model.number="knobRep" type="range" min="1" max="1.5" step="0.01">
+        </div>
+        <div class="knob-row">
+          <div class="knob-row-top"><span>Max Reply Length</span><output>{{ knobLen }} tok</output></div>
+          <input v-model.number="knobLen" type="range" min="30" max="360" step="10">
+        </div>
+
+        <label class="knob-check">
+          <input v-model="knobRag" type="checkbox">
+          <span>Live Knowledge &amp; Weather Lookup</span>
+        </label>
+        <label class="knob-check">
+          <input v-model="knobPyTools" type="checkbox">
+          <span>Auto Internal Python Tool (LemAI-Py)</span>
+        </label>
+
+        <div class="pop-divider"></div>
+        <button v-if="savedChats.length" type="button" class="drawer-danger-btn" @click="clearAllSavedChats">
+          Clear Saved Chat History ({{ savedChats.length }})
+        </button>
+      </template>
     </div>
 
-    <!-- Split Workspace: Left Chat Pane + Right Studio Pane (Canvas or Writer) -->
-    <div class="workspace-grid">
-      <div class="app-shell">
-        <main v-show="!isLanding" ref="stageRef" class="chat-stage">
-          <div class="chat-column" aria-live="polite">
-            <div v-for="msg in messages" :key="msg.id" class="msg-row" :class="msg.role">
-              <div v-if="msg.role === 'assistant'" class="avatar" aria-hidden="true">
-                <svg class="pixel-mascot" viewBox="0 0 16 16" shape-rendering="crispEdges">
-                  <rect x="7" y="1" width="2" height="1" fill="#15803d"/>
-                  <rect x="9" y="1" width="2" height="1" fill="#86efac"/>
-                  <rect x="8" y="2" width="2" height="1" fill="#4ade80"/>
-                  <rect x="5" y="3" width="6" height="1" fill="#4ade80"/>
-                  <rect x="4" y="4" width="8" height="1" fill="#4ade80"/>
-                  <rect x="3" y="5" width="10" height="6" fill="#22c55e"/>
-                  <rect x="4" y="5" width="3" height="1" fill="#86efac"/>
-                  <rect x="2" y="7" width="1" height="2" fill="#22c55e"/>
-                  <rect x="13" y="7" width="1" height="2" fill="#22c55e"/>
-                  <rect x="4" y="11" width="8" height="1" fill="#16a34a"/>
-                  <rect x="5" y="12" width="6" height="1" fill="#15803d"/>
-                  <g class="mascot-eyes">
-                    <rect x="5" y="7" width="2" height="2" fill="#052e16"/>
-                    <rect x="9" y="7" width="2" height="2" fill="#052e16"/>
-                  </g>
-                  <rect x="7" y="9" width="2" height="1" fill="#052e16"/>
-                  <rect x="5" y="13" width="2" height="2" fill="#16a34a"/>
-                  <rect x="9" y="13" width="2" height="2" fill="#16a34a"/>
-                </svg>
-              </div>
+    <!-- MAIN CONTENT AREA (Pure Black + Soft Emerald Radial Glow) -->
+    <div class="main-area">
+      <!-- Top-Right Circular Gradient Exit Button (Back to LemHand) -->
+      <RouterLink to="/" class="exit-btn" title="Exit to LemHand">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h7"/>
+          <path d="M11 3v18" opacity="0.35"/>
+          <path d="M15 12h7"/>
+          <polyline points="18.5 8.5 22 12 18.5 15.5"/>
+        </svg>
+      </RouterLink>
 
-              <div class="bubble-stack">
-                <div v-if="msg.directTool" class="tool-badge">
-                  <span class="tool-badge-tag">{{ msg.directTool.tool }}</span>
-                  <span>{{ msg.directTool.badge }}</span>
-                </div>
-
-                <details v-if="msg.pyCode" class="rag-details">
-                  <summary>Created Python Tool (LemAI-Py)</summary>
-                  <pre class="py-code">{{ msg.pyCode }}</pre>
-                </details>
-
-                <details v-if="msg.ragInfo" class="rag-details">
-                  <summary>Checked {{ msg.ragInfo.source }}</summary>
-                  <p>{{ msg.ragInfo.summary }}</p>
-                </details>
-
-                <div class="bubble" :class="{ streaming: msg.streaming }">{{ msg.text }}</div>
-
-                <div v-if="msg.role === 'assistant'" class="msg-meta">
-                  <span>{{ msg.meta }}</span>
-                  <button v-if="msg.studioLink" type="button" class="copy-btn" @click="studioMode = msg.studioLink">
-                    Open {{ msg.studioLink === 'canvas' ? 'Canvas' : 'Writer' }}
-                  </button>
-                  <button type="button" class="copy-btn" @click="copyMessage(msg)">
-                    {{ msg.copied ? 'Copied!' : 'Copy' }}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </main>
-
-        <!-- Side-by-side mascot + heading -->
-        <section v-if="isLanding" class="landing-head">
-          <svg class="pixel-mascot hero-mascot" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-label="LemAI mascot">
-            <rect x="7" y="1" width="2" height="1" fill="#15803d"/>
-            <rect x="9" y="1" width="2" height="1" fill="#86efac"/>
-            <rect x="8" y="2" width="2" height="1" fill="#4ade80"/>
-            <rect x="5" y="3" width="6" height="1" fill="#4ade80"/>
-            <rect x="4" y="4" width="8" height="1" fill="#4ade80"/>
-            <rect x="3" y="5" width="10" height="6" fill="#22c55e"/>
-            <rect x="4" y="5" width="3" height="1" fill="#86efac"/>
-            <rect x="2" y="7" width="1" height="2" fill="#22c55e"/>
-            <rect x="13" y="7" width="1" height="2" fill="#22c55e"/>
-            <rect x="4" y="11" width="8" height="1" fill="#16a34a"/>
-            <rect x="5" y="12" width="6" height="1" fill="#15803d"/>
-            <g class="mascot-eyes">
-              <rect x="5" y="7" width="2" height="2" fill="#052e16"/>
-              <rect x="9" y="7" width="2" height="2" fill="#052e16"/>
-            </g>
-            <rect x="4" y="9" width="1" height="1" fill="#86efac"/>
-            <rect x="11" y="9" width="1" height="1" fill="#86efac"/>
-            <rect x="7" y="9" width="2" height="1" fill="#052e16"/>
-            <rect x="5" y="13" width="2" height="2" fill="#16a34a"/>
-            <rect x="9" y="13" width="2" height="2" fill="#16a34a"/>
-          </svg>
-          <h1>What will we do today?</h1>
-        </section>
-
-        <footer class="composer-dock">
-          <div class="composer-wrap" @click.stop>
-            <!-- Slash Command Autocomplete Menu -->
-            <div v-if="filteredSlash.length > 0" class="slash-popover">
-              <div class="pop-section-title">LemAI Tools &amp; Commands</div>
-              <button
-                v-for="(item, i) in filteredSlash"
-                :key="item.cmd"
-                type="button"
-                class="slash-opt"
-                :class="{ selected: i === slashIdx }"
-                @mouseenter="slashIdx = i"
-                @click="selectSlashCommand(item)"
-              >
-                <span class="slash-cmd">{{ item.cmd }}</span>
-                <span class="slash-info">
-                  <strong>{{ item.label }}</strong>
-                  <small>{{ item.desc }}</small>
-                </span>
-                <span class="slash-badge">{{ item.badge }}</span>
-              </button>
-            </div>
-
-            <!-- Unified '+' Menu: Tools + Generation Knobs -->
-            <div v-if="showPlusMenu" class="knobs-popover">
-              <div class="knobs-head">
-                <strong>Tools &amp; Knobs</strong>
-                <button type="button" class="copy-btn" @click="closePopovers">Done</button>
-              </div>
-
-              <div class="tool-quick-grid">
-                <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'canvas' }" @click="activateToolMode('canvas')">
-                  <strong>Canvas</strong>
-                  <small>HTML / CSS / JS</small>
-                </button>
-                <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'writer' }" @click="activateToolMode('writer')">
-                  <strong>Writer</strong>
-                  <small>Essays &amp; Rubric</small>
-                </button>
-                <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'python' }" @click="activateToolMode('python')">
-                  <strong>Python</strong>
-                  <small>Run Code Tool</small>
-                </button>
-              </div>
-
-              <div class="pop-divider"></div>
-
-              <div class="knob-row">
-                <div class="knob-row-top"><span>Creativity (Temperature)</span><output>{{ Number(knobTemp).toFixed(2) }}</output></div>
-                <input v-model.number="knobTemp" type="range" min="0" max="1.4" step="0.05">
-              </div>
-              <div class="knob-row">
-                <div class="knob-row-top"><span>Top-k</span><output>{{ knobTopK === 0 ? 'Off' : knobTopK }}</output></div>
-                <input v-model.number="knobTopK" type="range" min="0" max="100" step="1">
-              </div>
-              <div class="knob-row">
-                <div class="knob-row-top"><span>Top-p</span><output>{{ Number(knobTopP).toFixed(2) }}</output></div>
-                <input v-model.number="knobTopP" type="range" min="0.5" max="1" step="0.01">
-              </div>
-              <div class="knob-row">
-                <div class="knob-row-top"><span>Repetition Penalty</span><output>{{ Number(knobRep).toFixed(2) }}</output></div>
-                <input v-model.number="knobRep" type="range" min="1" max="1.5" step="0.01">
-              </div>
-              <div class="knob-row">
-                <div class="knob-row-top"><span>Max Reply Length</span><output>{{ knobLen }} tok</output></div>
-                <input v-model.number="knobLen" type="range" min="30" max="360" step="10">
-              </div>
-              <label class="knob-check">
-                <input v-model="knobRag" type="checkbox">
-                <span>Live Knowledge &amp; Weather Lookup</span>
-              </label>
-              <label class="knob-check">
-                <input v-model="knobPyTools" type="checkbox">
-                <span>Auto Internal Python Tool (LemAI-Py)</span>
-              </label>
-            </div>
-
-            <!-- Model & Thinking Popover -->
-            <div v-if="showModels" class="model-popover">
-              <button
-                v-for="m in models"
-                :key="m.id"
-                type="button"
-                class="model-opt"
-                @click="selectModel(m)"
-              >
-                <span class="model-opt-check">{{ activeModel.id === m.id ? '✓' : '' }}</span>
-                <span class="model-opt-info">
-                  <strong>{{ m.name }}</strong>
-                  <small>{{ m.subtitle }}</small>
-                </span>
-              </button>
-
-              <div class="pop-divider"></div>
-              <div class="pop-thinking-row">
-                <span>Thinking level</span>
-                <div class="think-pills" role="group" aria-label="Thinking level">
-                  <button type="button" class="think-pill" :class="{ active: thinkingLevel === 'low' }" @click="setThinking('low')">Low</button>
-                  <button type="button" class="think-pill" :class="{ active: thinkingLevel === 'medium' }" @click="setThinking('medium')">Med</button>
-                  <button type="button" class="think-pill" :class="{ active: thinkingLevel === 'high' }" @click="setThinking('high')">High</button>
-                </div>
-              </div>
-            </div>
-
-            <!-- Pill Composer -->
-            <div class="composer-pill">
-              <button
-                type="button"
-                class="plus-btn"
-                :class="{ active: showPlusMenu }"
-                title="Tools (Canvas, Writer, Python) & Knobs"
-                @click="showPlusMenu = !showPlusMenu; showModels = false"
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-                  <line x1="12" y1="5" x2="12" y2="19"></line>
-                  <line x1="5" y1="12" x2="19" y2="12"></line>
-                </svg>
-              </button>
-
-              <!-- Active Mode Pill (Canvas / Writer / Python) -->
-              <span v-if="activeMode" class="mode-pill" :class="'mode-' + activeMode">
-                <span>{{ activeMode === 'canvas' ? 'Canvas' : (activeMode === 'writer' ? 'Writer' : 'Python') }}</span>
-                <button type="button" class="mode-pill-x" title="Exit tool mode" @click="clearMode">×</button>
-              </span>
-
-              <textarea
-                ref="inputRef"
-                v-model="inputText"
-                class="composer-input"
-                rows="1"
-                :placeholder="placeholderText"
-                @input="autoGrow"
-                @keydown="handleKeydown"
-              ></textarea>
-
-              <button
-                type="button"
-                class="model-trigger"
-                :class="{ active: showModels }"
-                @click="showModels = !showModels; showPlusMenu = false"
-              >
-                <span>{{ activeModel.name }}</span>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="6 9 12 15 18 9"></polyline>
-                </svg>
-              </button>
-
-              <button
-                type="button"
-                class="send-btn"
-                :class="{ 'stop-mode': generating }"
-                :disabled="!modelReady && !activeMode && !generating"
-                :title="generating ? 'Stop generating' : 'Send message'"
-                @click="sendMessage()"
-              >
-                <svg v-if="generating" width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
-                  <rect x="5" y="5" width="14" height="14" rx="2"/>
-                </svg>
-                <svg v-else width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                  <line x1="12" y1="19" x2="12" y2="5"></line>
-                  <polyline points="5 12 12 5 19 12"></polyline>
-                </svg>
-              </button>
-            </div>
-
-            <div v-if="!isLanding" class="composer-foot">{{ footStatus }}</div>
-          </div>
-        </footer>
-
-        <div v-if="isLanding" class="landing-suggestions">
-          <button
-            v-for="s in SUGGESTIONS"
-            :key="s.prompt"
-            type="button"
-            class="suggest-row"
-            @click="sendMessage(s.prompt)"
-          >
-            <span class="suggest-dot">✦</span>
-            <span>{{ s.label }}</span>
-          </button>
+      <!-- Discreet Floating Model Load Pill -->
+      <div v-if="loadVisible" class="load-pill" role="status" aria-live="polite">
+        <span>{{ loadText }}</span>
+        <div class="progress-track">
+          <div class="progress-fill" :style="{ width: loadPct + '%' }"></div>
         </div>
       </div>
 
-      <!-- RIGHT SPLIT-SCREEN STUDIO PANE: LEMAI CANVAS -->
+      <!-- Split Workspace: Chat Pane + Right Studio Pane (Canvas or Writer) -->
+      <div class="workspace-grid">
+        <div class="app-shell">
+          <!-- Clean Centered Hero on Landing (matches mockup) -->
+          <section v-if="isLanding" class="landing-hero">
+            <h1>What will we do today?</h1>
+          </section>
+
+          <!-- Scrollable Chat Stream -->
+          <main v-else ref="stageRef" class="chat-stage">
+            <div class="chat-column" aria-live="polite">
+              <div v-for="msg in messages" :key="msg.id" class="msg-row" :class="msg.role">
+                <div v-if="msg.role === 'assistant'" class="avatar" aria-hidden="true">
+                  <img :src="lemaiLogo" alt="LemAI" class="avatar-logo" />
+                </div>
+
+                <div class="bubble-stack">
+                  <div v-if="msg.directTool" class="tool-badge">
+                    <span class="tool-badge-tag">{{ msg.directTool.tool }}</span>
+                    <span>{{ msg.directTool.badge }}</span>
+                  </div>
+
+                  <details v-if="msg.pyCode" class="rag-details">
+                    <summary>Created Python Tool (LemAI-Py)</summary>
+                    <pre class="py-code">{{ msg.pyCode }}</pre>
+                  </details>
+
+                  <details v-if="msg.ragInfo" class="rag-details">
+                    <summary>Checked {{ msg.ragInfo.source }}</summary>
+                    <p>{{ msg.ragInfo.summary }}</p>
+                  </details>
+
+                  <div class="bubble" :class="{ streaming: msg.streaming }">{{ msg.text }}</div>
+
+                  <div v-if="msg.role === 'assistant'" class="msg-meta">
+                    <span>{{ msg.meta }}</span>
+                    <button v-if="msg.studioLink" type="button" class="copy-btn" @click="studioMode = msg.studioLink">
+                      Open {{ msg.studioLink === 'canvas' ? 'Canvas' : 'Writer' }}
+                    </button>
+                    <button type="button" class="copy-btn" @click="copyMessage(msg)">
+                      {{ msg.copied ? 'Copied!' : 'Copy' }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </main>
+
+          <!-- Bottom-Docked Glowing Pill Composer (matches mockup) -->
+          <footer class="composer-dock">
+            <div class="composer-wrap" @click.stop>
+              <!-- Slash Command Autocomplete Menu -->
+              <div v-if="filteredSlash.length > 0" class="slash-popover">
+                <div class="pop-section-title">LemAI Tools &amp; Commands</div>
+                <button
+                  v-for="(item, i) in filteredSlash"
+                  :key="item.cmd"
+                  type="button"
+                  class="slash-opt"
+                  :class="{ selected: i === slashIdx }"
+                  @mouseenter="slashIdx = i"
+                  @click="selectSlashCommand(item)"
+                >
+                  <span class="slash-cmd">{{ item.cmd }}</span>
+                  <span class="slash-info">
+                    <strong>{{ item.label }}</strong>
+                    <small>{{ item.desc }}</small>
+                  </span>
+                  <span class="slash-badge">{{ item.badge }}</span>
+                </button>
+              </div>
+
+              <!-- Unified '+' Menu: Quick Tools + Generation Knobs -->
+              <div v-if="showPlusMenu" class="knobs-popover">
+                <div class="knobs-head">
+                  <strong>Tools &amp; Knobs</strong>
+                  <button type="button" class="copy-btn" @click="closePopovers">Done</button>
+                </div>
+
+                <div class="tool-quick-grid">
+                  <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'canvas' }" @click="activateToolMode('canvas')">
+                    <strong>Canvas</strong>
+                    <small>HTML / CSS / JS</small>
+                  </button>
+                  <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'writer' }" @click="activateToolMode('writer')">
+                    <strong>Writer</strong>
+                    <small>Essays &amp; Rubric</small>
+                  </button>
+                  <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'python' }" @click="activateToolMode('python')">
+                    <strong>Python</strong>
+                    <small>Run Code Tool</small>
+                  </button>
+                </div>
+
+                <div class="pop-divider"></div>
+
+                <div class="knob-row">
+                  <div class="knob-row-top"><span>Creativity (Temperature)</span><output>{{ Number(knobTemp).toFixed(2) }}</output></div>
+                  <input v-model.number="knobTemp" type="range" min="0" max="1.4" step="0.05">
+                </div>
+                <div class="knob-row">
+                  <div class="knob-row-top"><span>Max Reply Length</span><output>{{ knobLen }} tok</output></div>
+                  <input v-model.number="knobLen" type="range" min="30" max="360" step="10">
+                </div>
+                <label class="knob-check">
+                  <input v-model="knobRag" type="checkbox">
+                  <span>Live Knowledge &amp; Weather Lookup</span>
+                </label>
+                <label class="knob-check">
+                  <input v-model="knobPyTools" type="checkbox">
+                  <span>Auto Internal Python Tool (LemAI-Py)</span>
+                </label>
+              </div>
+
+              <!-- Model & Thinking Popover -->
+              <div v-if="showModels" class="model-popover">
+                <button
+                  v-for="m in models"
+                  :key="m.id"
+                  type="button"
+                  class="model-opt"
+                  @click="selectModel(m)"
+                >
+                  <span class="model-opt-check">{{ activeModel.id === m.id ? '✓' : '' }}</span>
+                  <span class="model-opt-info">
+                    <strong>{{ m.name }}</strong>
+                    <small>{{ m.subtitle }}</small>
+                  </span>
+                </button>
+
+                <div class="pop-divider"></div>
+                <div class="pop-thinking-row">
+                  <span>Thinking level</span>
+                  <div class="think-pills" role="group" aria-label="Thinking level">
+                    <button type="button" class="think-pill" :class="{ active: thinkingLevel === 'low' }" @click="setThinking('low')">Low</button>
+                    <button type="button" class="think-pill" :class="{ active: thinkingLevel === 'medium' }" @click="setThinking('medium')">Med</button>
+                    <button type="button" class="think-pill" :class="{ active: thinkingLevel === 'high' }" @click="setThinking('high')">High</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Pill Composer -->
+              <div class="composer-pill">
+                <button
+                  type="button"
+                  class="plus-btn"
+                  :class="{ active: showPlusMenu }"
+                  title="Tools (Canvas, Writer, Python) & Knobs"
+                  @click="showPlusMenu = !showPlusMenu; showModels = false; activeRailPanel = null"
+                >
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+                    <line x1="12" y1="4.5" x2="12" y2="19.5"></line>
+                    <line x1="4.5" y1="12" x2="19.5" y2="12"></line>
+                  </svg>
+                </button>
+
+                <!-- Active Mode Pill (Canvas / Writer / Python) -->
+                <span v-if="activeMode" class="mode-pill" :class="'mode-' + activeMode">
+                  <span>{{ activeMode === 'canvas' ? 'Canvas' : (activeMode === 'writer' ? 'Writer' : 'Python') }}</span>
+                  <button type="button" class="mode-pill-x" title="Exit tool mode" @click="clearMode">×</button>
+                </span>
+
+                <textarea
+                  ref="inputRef"
+                  v-model="inputText"
+                  class="composer-input"
+                  rows="1"
+                  :placeholder="placeholderText"
+                  @input="autoGrow"
+                  @keydown="handleKeydown"
+                ></textarea>
+
+                <button
+                  type="button"
+                  class="model-trigger"
+                  :class="{ active: showModels }"
+                  @click="showModels = !showModels; showPlusMenu = false; activeRailPanel = null"
+                >
+                  <span>{{ activeModelShortName }}</span>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
+                </button>
+
+                <button
+                  type="button"
+                  class="send-btn"
+                  :class="{ 'stop-mode': generating }"
+                  :disabled="!modelReady && !activeMode && !generating"
+                  :title="generating ? 'Stop generating' : 'Send message'"
+                  @click="sendMessage()"
+                >
+                  <svg v-if="generating" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                    <rect x="5" y="5" width="14" height="14" rx="2"/>
+                  </svg>
+                  <svg v-else width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="12" y1="19" x2="12" y2="5"></line>
+                    <polyline points="5.5 11.5 12 5 18.5 11.5"></polyline>
+                  </svg>
+                </button>
+              </div>
+
+              <div class="composer-foot">LemAI is AI and can make mistakes.</div>
+            </div>
+          </footer>
+        </div>
+
+        <!-- RIGHT SPLIT-SCREEN STUDIO PANE: LEMAI CANVAS -->
       <aside v-if="studioMode === 'canvas'" class="studio-pane">
         <div class="studio-head">
           <div class="studio-title-row">
@@ -1264,40 +1472,44 @@ onUnmounted(() => {
           </span>
         </div>
       </aside>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
 .lemai-root {
-  --bg: #0e100f;
-  --bg-elev: #151917;
-  --bg-pill: #1b1f1d;
-  --bg-pill-hover: #232926;
-  --bg-popover: #1c201e;
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(74, 222, 128, 0.28);
-  --text: #eef4f0;
-  --text-muted: #93a39a;
-  --accent: #22c55e;
+  --bg: #000000;
+  --rail-bg: #353536;
+  --rail-fg: rgba(255, 255, 255, 0.9);
+  --rail-hover: rgba(255, 255, 255, 0.12);
+  --bg-elev: #111312;
+  --bg-pill: #232125;
+  --bg-pill-hover: #2d2b30;
+  --bg-popover: #1b1b1e;
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(34, 197, 94, 0.38);
+  --text: #f3f6f4;
+  --text-muted: #9a9da1;
+  --accent: #08c652;
   --accent-bright: #4ade80;
-  --accent-soft: rgba(34, 197, 94, 0.14);
-  --accent-glow: rgba(34, 197, 94, 0.22);
-  --user-bubble: #1d2621;
-  --user-border: rgba(74, 222, 128, 0.22);
+  --accent-soft: rgba(8, 198, 82, 0.15);
+  --accent-glow: rgba(18, 138, 64, 0.34);
+  --user-bubble: #1a241e;
+  --user-border: rgba(74, 222, 128, 0.24);
   --user-text: #eef7f1;
-  --bot-bubble: #151917;
-  --shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
+  --bot-bubble: #161817;
+  --shadow: 0 16px 44px rgba(0, 0, 0, 0.65);
 
   position: fixed;
   inset: 0;
   z-index: 9999;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   overflow: hidden;
   background: var(--bg);
   color: var(--text);
-  font-family: "Instrument Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: "Instrument Sans", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -1332,6 +1544,9 @@ onUnmounted(() => {
 
 .lemai-root[data-lemai-theme="light"] {
   --bg: #f6faf7;
+  --rail-bg: #e7ede9;
+  --rail-fg: #1b2e22;
+  --rail-hover: rgba(15, 45, 28, 0.08);
   --bg-elev: #ffffff;
   --bg-pill: #ffffff;
   --bg-pill-hover: #edf5ef;
@@ -1340,156 +1555,393 @@ onUnmounted(() => {
   --border-strong: rgba(22, 163, 74, 0.34);
   --text: #112118;
   --text-muted: #5a7064;
-  --accent: #16a34a;
+  --accent: #08c652;
   --accent-bright: #16a34a;
   --accent-soft: rgba(22, 163, 74, 0.1);
-  --accent-glow: rgba(34, 197, 94, 0.18);
+  --accent-glow: rgba(34, 197, 94, 0.22);
   --user-bubble: #e6f6ec;
   --user-border: rgba(22, 163, 74, 0.25);
   --user-text: #0f291a;
   --bot-bubble: #ffffff;
-  --shadow: 0 12px 34px rgba(16, 40, 26, 0.1);
+  --shadow: 0 12px 34px rgba(16, 40, 26, 0.12);
 }
 
-.lemai-root::before {
-  content: "";
+/* ---------- Left Vertical Sidebar Rail ---------- */
+.sidebar-rail {
+  width: 58px;
+  flex-shrink: 0;
+  height: 100%;
+  background: var(--rail-bg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 0 18px;
+  z-index: 35;
+  border-right: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.rail-top,
+.rail-bottom {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.rail-top {
+  gap: 12px;
+}
+
+.rail-logo-btn {
+  width: 42px;
+  height: 42px;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: none !important;
+  border-radius: 10px !important;
+  background: transparent !important;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.rail-logo-btn:hover {
+  background: var(--rail-hover) !important;
+  transform: scale(1.04);
+}
+
+.rail-logo {
+  width: 34px;
+  height: 34px;
+  object-fit: contain;
+  display: block;
+}
+
+.rail-divider {
+  width: 30px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--rail-fg);
+  opacity: 0.82;
+  margin: 2px 0 6px;
+}
+
+.rail-icon-btn {
+  width: 42px;
+  height: 42px;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: none !important;
+  border-radius: 11px !important;
+  background: transparent !important;
+  color: var(--rail-fg);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.rail-icon-btn:hover,
+.rail-icon-btn.active {
+  background: var(--rail-hover) !important;
+  color: #ffffff;
+}
+
+.lemai-root[data-lemai-theme="light"] .rail-icon-btn:hover,
+.lemai-root[data-lemai-theme="light"] .rail-icon-btn.active {
+  color: #0e7c3a;
+}
+
+/* ---------- Sidebar Slide-Out Drawer (Search / Apps / Settings) ---------- */
+.rail-drawer {
   position: fixed;
+  top: 14px;
+  left: 70px;
+  width: min(320px, calc(100vw - 84px));
+  max-height: calc(100vh - 28px);
+  overflow-y: auto;
+  padding: 14px 15px;
+  border-radius: 18px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rail-drawer.drawer-settings {
+  top: auto;
+  bottom: 14px;
+}
+
+.drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13.5px;
+}
+
+.drawer-search-input {
+  width: 100%;
+  padding: 9px 12px !important;
+  border-radius: 11px !important;
+  border: 1px solid var(--border) !important;
+  background: rgba(0, 0, 0, 0.35) !important;
+  color: var(--text) !important;
+  font-family: inherit;
+  font-size: 13px;
+  outline: none !important;
+}
+
+.lemai-root[data-lemai-theme="light"] .drawer-search-input {
+  background: #f1f5f2 !important;
+}
+
+.drawer-search-input:focus {
+  border-color: var(--border-strong) !important;
+}
+
+.drawer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.drawer-empty {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  padding: 12px 6px;
+  text-align: center;
+}
+
+.chat-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 11px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.03);
+  cursor: pointer;
+}
+
+.chat-history-row:hover,
+.chat-history-row.current {
+  background: var(--accent-soft);
+  border-color: var(--border-strong);
+}
+
+.chat-history-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.chat-history-info strong {
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-history-info small {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.chat-del-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0 !important;
+  border: none !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  color: var(--text-muted);
+  font-size: 15px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.chat-del-btn:hover { background: rgba(239, 68, 68, 0.16) !important; color: #f87171; }
+
+.drawer-apps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.app-card-btn {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 11px 12px !important;
+  border-radius: 13px !important;
+  border: 1px solid var(--border) !important;
+  background: rgba(255, 255, 255, 0.03) !important;
+  color: var(--text);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.app-card-btn:hover,
+.app-card-btn.active {
+  background: var(--accent-soft) !important;
+  border-color: var(--border-strong) !important;
+}
+
+.app-card-btn strong { font-size: 13.5px; }
+.app-card-btn small { font-size: 11.5px; color: var(--text-muted); line-height: 1.35; }
+
+.app-card-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  margin-bottom: 2px;
+}
+.app-card-tag.canvas { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
+.app-card-tag.writer { background: rgba(192, 132, 252, 0.16); color: #c084fc; }
+.app-card-tag.python { background: rgba(74, 222, 128, 0.16); color: #4ade80; }
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.drawer-danger-btn {
+  width: 100%;
+  padding: 8px 10px !important;
+  border-radius: 10px !important;
+  border: 1px solid rgba(239, 68, 68, 0.35) !important;
+  background: rgba(239, 68, 68, 0.1) !important;
+  color: #f87171;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.drawer-danger-btn:hover { background: rgba(239, 68, 68, 0.2) !important; }
+
+/* ---------- Main Area (Pure Black + Soft Emerald Ambient Glow) ---------- */
+.main-area {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.main-area::before {
+  content: "";
+  position: absolute;
   inset: 0;
   pointer-events: none;
   z-index: 0;
   background: radial-gradient(
-    ellipse 46% 36% at 50% 48%,
-    var(--accent-glow) 0%,
-    rgba(16, 185, 129, 0.08) 42%,
-    transparent 74%
+    ellipse 68% 58% at 50% 48%,
+    rgba(16, 98, 44, 0.65) 0%,
+    rgba(9, 48, 22, 0.38) 44%,
+    rgba(0, 0, 0, 0) 78%
   );
-  opacity: 0.32;
+  opacity: 0.42;
   transition: opacity 0.4s ease;
 }
 
-.lemai-root.is-landing::before {
+.lemai-root.is-landing .main-area::before {
   opacity: 1;
 }
 
-/* ---------- Topbar ---------- */
-.topbar {
-  position: relative;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 20px;
-  border-bottom: 1px solid transparent;
+.lemai-root[data-lemai-theme="light"] .main-area::before {
+  background: radial-gradient(
+    ellipse 62% 52% at 50% 48%,
+    rgba(34, 197, 94, 0.16) 0%,
+    rgba(16, 185, 129, 0.06) 46%,
+    transparent 76%
+  );
 }
 
-.lemai-root.has-studio .topbar {
-  border-bottom-color: var(--border);
+/* ---------- Top-Right Circular Gradient Exit Button ---------- */
+.exit-btn {
+  position: absolute;
+  top: 18px;
+  right: 20px;
+  z-index: 30;
+  width: 44px;
+  height: 44px;
+  border-radius: 50% !important;
+  background: linear-gradient(135deg, #2f9c66 0%, #26a99c 52%, #29b6e0 100%);
+  color: #ffffff !important;
+  display: grid;
+  place-items: center;
+  text-decoration: none;
+  box-shadow: 0 4px 18px rgba(38, 170, 156, 0.35) !important;
+  transition: transform 0.15s ease, filter 0.15s ease;
 }
 
-.brand {
+.exit-btn:hover {
+  transform: scale(1.06);
+  filter: brightness(1.08);
+}
+
+.lemai-root.has-studio .exit-btn {
+  top: 9px;
+  right: 12px;
+  width: 34px;
+  height: 34px;
+}
+
+/* ---------- Discreet Floating Model Load Pill ---------- */
+.load-pill {
+  position: absolute;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
   display: flex;
   align-items: center;
   gap: 10px;
-}
-
-.brand-mark {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  background: var(--accent-soft);
-  border: 1px solid var(--border-strong);
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-}
-
-.pixel-mascot {
-  display: block;
-  image-rendering: pixelated;
-}
-
-.brand-mark .pixel-mascot { width: 24px; height: 24px; }
-
-.hero-mascot {
-  width: 44px;
-  height: 44px;
-  flex-shrink: 0;
-  filter: drop-shadow(0 6px 18px var(--accent-glow));
-  animation: mascotFloat 2.8s ease-in-out infinite;
-}
-
-.mascot-eyes {
-  transform-origin: center 8px;
-  animation: mascotBlink 4.6s infinite;
-}
-
-@keyframes mascotFloat {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-4px); }
-}
-
-@keyframes mascotBlink {
-  0%, 92%, 100% { transform: scaleY(1); }
-  95%, 97% { transform: scaleY(0.15); }
-}
-
-.brand-title { display: flex; flex-direction: column; line-height: 1.15; }
-.brand-title strong { font-size: 15.5px; letter-spacing: -0.02em; }
-.brand-title span { font-size: 11px; color: var(--text-muted); }
-
-.top-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-
-.ghost-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 32px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.85);
   border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--bg-pill) 75%, transparent);
+  backdrop-filter: blur(8px);
+  font-size: 12px;
   color: var(--text-muted);
-  border-radius: 999px !important;
-  padding: 0 13px !important;
-  margin: 0 !important;
-  font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  line-height: 1;
-  cursor: pointer;
-  text-decoration: none;
-  transition: background 0.15s, color 0.15s, border-color 0.15s;
+  max-width: min(460px, calc(100% - 130px));
 }
 
-.ghost-btn:hover, .ghost-btn.is-active {
-  background: var(--accent-soft);
-  color: var(--accent-bright);
-  border-color: var(--border-strong);
-}
-
-.load-bar {
-  position: relative;
-  z-index: 18;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  padding: 7px 18px;
-  font-size: 12.5px;
-  color: var(--text-muted);
+.lemai-root[data-lemai-theme="light"] .load-pill {
+  background: rgba(255, 255, 255, 0.9);
 }
 
 .progress-track {
-  width: 210px;
-  height: 5px;
+  width: 110px;
+  height: 4px;
   border-radius: 999px;
   background: var(--border);
   overflow: hidden;
+  flex-shrink: 0;
 }
 
 .progress-fill {
   height: 100%;
-  background: linear-gradient(90deg, #16a34a, #4ade80);
+  background: linear-gradient(90deg, #08c652, #29b6e0);
   border-radius: 999px;
   transition: width 0.18s ease;
 }
@@ -1518,81 +1970,46 @@ onUnmounted(() => {
   border-right: 1px solid var(--border);
 }
 
-.lemai-root.is-landing .app-shell {
-  justify-content: center;
+/* Centered clean hero on landing */
+.landing-hero {
+  flex: 1;
+  min-height: 0;
+  display: flex;
   align-items: center;
-  padding: 0 16px 48px;
+  justify-content: center;
+  padding: 32px 24px 12px;
+  text-align: center;
+}
+
+.landing-hero h1 {
+  margin: 0 !important;
+  font-size: clamp(2.35rem, 4.8vw, 3.65rem);
+  font-weight: 400;
+  letter-spacing: -0.015em;
+  line-height: 1.18;
+  color: #ffffff;
+}
+
+.lemai-root[data-lemai-theme="light"] .landing-hero h1 {
+  color: #112118;
 }
 
 .chat-stage {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 18px 16px 24px;
+  padding: 28px 18px 20px;
   scroll-behavior: smooth;
   width: 100%;
 }
 
 .chat-column {
-  max-width: 740px;
+  max-width: 760px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 18px;
 }
-
-.landing-head {
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: center;
-  gap: 14px;
-  margin-bottom: 24px;
-  max-width: 680px;
-}
-
-.landing-head h1 {
-  margin: 0 !important;
-  font-size: clamp(24px, 3.8vw, 34px);
-  font-weight: 500;
-  letter-spacing: -0.025em;
-  line-height: 1.2;
-  color: var(--text);
-}
-
-.landing-suggestions {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  width: 100%;
-  max-width: 580px;
-  margin: 18px auto 0;
-}
-
-.suggest-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  border: none !important;
-  background: transparent !important;
-  color: var(--text-muted);
-  font-family: inherit;
-  font-size: 13.5px;
-  line-height: 1.35;
-  padding: 7px 12px !important;
-  margin: 0 !important;
-  border-radius: 10px !important;
-  cursor: pointer;
-  text-align: left;
-}
-
-.suggest-row:hover {
-  background: var(--accent-soft) !important;
-  color: var(--text);
-}
-
-.suggest-dot { color: var(--accent-bright); font-size: 12px; flex-shrink: 0; }
 
 /* ---------- Bubbles ---------- */
 .msg-row { display: flex; align-items: flex-start; gap: 12px; }
@@ -1602,14 +2019,20 @@ onUnmounted(() => {
   width: 32px;
   height: 32px;
   border-radius: 10px;
-  background: var(--accent-soft);
-  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
   display: grid;
   place-items: center;
   flex-shrink: 0;
   margin-top: 2px;
 }
-.avatar .pixel-mascot { width: 22px; height: 22px; }
+
+.avatar-logo {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  display: block;
+}
 
 .bubble-stack { max-width: min(86%, 640px); display: flex; flex-direction: column; gap: 6px; }
 .msg-row.user .bubble-stack { align-items: flex-end; }
@@ -1714,42 +2137,58 @@ onUnmounted(() => {
 }
 .copy-btn:hover { background: var(--accent-soft); color: var(--accent-bright); }
 
-/* ---------- Composer ---------- */
-.composer-dock { width: 100%; padding: 8px 16px 16px; flex-shrink: 0; }
-.lemai-root.is-landing .composer-dock { padding: 0; }
-.composer-wrap { max-width: 680px; width: 100%; margin: 0 auto; position: relative; }
+/* ---------- Bottom-Docked Glowing Pill Composer (matches mockup) ---------- */
+.composer-dock {
+  width: 100%;
+  padding: 10px 24px 12px;
+  flex-shrink: 0;
+}
+
+.composer-wrap {
+  max-width: 780px;
+  width: 100%;
+  margin: 0 auto;
+  position: relative;
+}
 
 .composer-pill {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 10px 8px 12px;
-  border-radius: 28px;
+  gap: 10px;
+  padding: 9px 11px 9px 18px;
+  border-radius: 999px;
   background: var(--bg-pill);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  box-shadow: 0 0 40px var(--accent-glow), 0 8px 28px rgba(0, 0, 0, 0.68);
+  transition: box-shadow 0.2s ease, border-color 0.2s ease;
+}
+
+.lemai-root[data-lemai-theme="light"] .composer-pill {
   border: 1px solid var(--border);
-  box-shadow: var(--shadow);
+  box-shadow: 0 0 30px var(--accent-glow), 0 6px 20px rgba(16, 40, 26, 0.08);
 }
 
 .composer-pill:focus-within {
-  border-color: var(--border-strong);
-  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow);
+  border-color: rgba(34, 197, 94, 0.35);
+  box-shadow: 0 0 48px rgba(18, 160, 72, 0.42), 0 10px 30px rgba(0, 0, 0, 0.72);
 }
 
 .plus-btn {
-  width: 36px;
-  height: 36px;
+  width: 38px;
+  height: 38px;
   padding: 0 !important;
   margin: 0 !important;
   border-radius: 50% !important;
   border: none !important;
-  background: transparent;
-  color: var(--text-muted);
+  background: transparent !important;
+  color: rgba(255, 255, 255, 0.88);
   display: grid;
   place-items: center;
   cursor: pointer;
   flex-shrink: 0;
 }
-.plus-btn:hover, .plus-btn.active { background: var(--bg-pill-hover); color: var(--accent-bright); }
+.plus-btn:hover, .plus-btn.active { background: var(--bg-pill-hover) !important; color: var(--accent-bright); }
+.lemai-root[data-lemai-theme="light"] .plus-btn { color: #2a3d31; }
 
 .mode-pill {
   display: inline-flex;
@@ -1790,56 +2229,66 @@ onUnmounted(() => {
   background: transparent !important;
   color: var(--text) !important;
   font-family: inherit;
-  font-size: 15px;
+  font-size: 15.5px;
+  font-weight: 400;
   line-height: 1.45;
   padding: 6px 4px !important;
   margin: 0 !important;
   max-height: 150px;
-  min-height: 34px !important;
-  height: 34px;
+  min-height: 36px !important;
+  height: 36px;
 }
-.composer-input::placeholder { color: var(--text-muted); }
+.composer-input::placeholder { color: #9c9b9f; }
 
 .model-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 36px;
+  gap: 6px;
+  height: 38px;
   padding: 0 12px !important;
   margin: 0 !important;
   border-radius: 999px !important;
   border: 1px solid transparent;
-  background: transparent;
-  color: var(--text);
+  background: transparent !important;
+  color: rgba(255, 255, 255, 0.92);
   font-family: inherit;
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 400;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
 }
-.model-trigger:hover, .model-trigger.active { background: var(--bg-pill-hover); border-color: var(--border-strong); }
+.model-trigger:hover, .model-trigger.active { background: var(--bg-pill-hover) !important; border-color: var(--border-strong); }
+.lemai-root[data-lemai-theme="light"] .model-trigger { color: #1b2e22; }
 
 .send-btn {
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
   padding: 0 !important;
   margin: 0 !important;
   border-radius: 50% !important;
   border: none !important;
-  background: linear-gradient(135deg, #4ade80, #16a34a);
+  background: #08c652;
   color: #052e16;
   display: grid;
   place-items: center;
   cursor: pointer;
   flex-shrink: 0;
-  box-shadow: 0 0 14px var(--accent-glow) !important;
+  transition: transform 0.14s ease, filter 0.14s ease;
 }
-.send-btn:disabled { opacity: 0.35; cursor: not-allowed; box-shadow: none !important; }
-.send-btn.stop-mode { background: #ef4444; color: #fff; box-shadow: 0 0 14px rgba(239, 68, 68, 0.35) !important; }
+.send-btn:hover:not(:disabled) { transform: scale(1.04); filter: brightness(1.06); }
+.send-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.send-btn.stop-mode { background: #ef4444; color: #fff; }
 
-.composer-foot { margin-top: 8px; text-align: center; font-size: 11.5px; color: var(--text-muted); }
+.composer-foot {
+  margin-top: 9px;
+  text-align: center;
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.72);
+  letter-spacing: 0.01em;
+}
+.lemai-root[data-lemai-theme="light"] .composer-foot { color: var(--text-muted); }
 
 /* ---------- Slash Autocomplete Popover ---------- */
 .slash-popover {
@@ -1997,7 +2446,19 @@ onUnmounted(() => {
 .knob-row { display: flex; flex-direction: column; gap: 4px; margin-bottom: 9px; font-size: 12.5px; }
 .knob-row-top { display: flex; justify-content: space-between; }
 .knob-row-top output { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--accent-bright); font-weight: 600; }
-.knob-row input[type="range"] { width: 100%; height: auto; padding: 0 !important; border: none !important; background: transparent !important; accent-color: var(--accent); }
+.knob-row input[type="range"] {
+  width: 100%;
+  height: 5px !important;
+  padding: 0 !important;
+  border: none !important;
+  border-radius: 999px !important;
+  background: rgba(255, 255, 255, 0.18) !important;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.lemai-root[data-lemai-theme="light"] .knob-row input[type="range"] {
+  background: rgba(15, 35, 24, 0.15) !important;
+}
 .knob-check { display: flex; align-items: center; gap: 8px; font-size: 12.5px; margin-top: 6px !important; padding: 0 !important; cursor: pointer; }
 .knob-check input { position: static !important; opacity: 1 !important; width: 15px !important; height: 15px !important; margin: 0 !important; accent-color: var(--accent); }
 
@@ -2194,15 +2655,24 @@ onUnmounted(() => {
   color: var(--text-muted);
 }
 
+.lemai-root.has-studio .studio-head {
+  padding-right: 54px;
+}
+
 @media (max-width: 900px) {
   .workspace-grid { flex-direction: column; }
   .lemai-root.has-studio .app-shell { flex: 0 0 46%; max-width: none; border-right: none; border-bottom: 1px solid var(--border); }
 }
 
 @media (max-width: 640px) {
-  .topbar { padding: 10px 12px; }
-  .landing-head { gap: 10px; }
-  .hero-mascot { width: 36px; height: 36px; }
+  .sidebar-rail { width: 48px; padding: 12px 0 14px; }
+  .rail-logo { width: 28px; height: 28px; }
+  .rail-icon-btn { width: 36px; height: 36px; }
+  .rail-drawer { left: 56px; width: calc(100vw - 68px); }
+  .composer-dock { padding: 8px 12px 10px; }
+  .composer-pill { padding: 7px 9px 7px 12px; gap: 6px; }
+  .send-btn { width: 38px; height: 38px; }
+  .exit-btn { top: 12px; right: 12px; width: 38px; height: 38px; }
   .model-popover { right: 0; width: min(290px, 100%); }
   .bubble-stack { max-width: 90%; }
 }
