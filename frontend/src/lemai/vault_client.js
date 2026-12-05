@@ -46,7 +46,8 @@ export const INTERNAL_PY_MODEL = {
 export const INTERNAL_CANVAS_MODEL = {
   id: "lemai-canvas",
   name: "LemAI Canvas",
-  bytes: 15200000,
+  bytes: 15320000,
+  v: 2,
   shards: ["lemai-canvas.lmai"],
 };
 
@@ -111,6 +112,6 @@ export async function resolveSecureLoadConfig(modelEntry) {
     vault: true,
     estBytes: modelEntry.bytes,
     keyMaterial: _kParts.join(""),
-    shards: modelEntry.shards.map((s) => `${VAULT_CDN}/${s}`),
+    shards: modelEntry.shards.map((s) => `${VAULT_CDN}/${s}${modelEntry.v ? `?v=${modelEntry.v}` : ""}`),
   };
 }

@@ -14,6 +14,7 @@ import {
   MODEL_CATALOG,
   resolveSecureLoadConfig,
 } from '../lemai/vault_client.js'
+import { analyzeCanvasRequest, applyCanvasPostGuard } from '../lemai/canvas_helper.js'
 
 const THINKING_PRESETS = {
   low: { label: 'Low', temperature: 0.35, topK: 40, topP: 0.9, repetitionPenalty: 1.15, maxTokens: 90, rag: false, ragChars: 280 },
@@ -332,15 +333,41 @@ function extractTitleFromHtml(html) {
   return m ? m[1].trim() : 'LemAI Canvas'
 }
 
+let activeCanvasSpec = null
+
 async function runCanvasGeneration(promptText, myReqId) {
+  const spec = analyzeCanvasRequest(promptText, canvasHtml.value)
   studioMode.value = 'canvas'
+
+  // Instant follow-up edits (e.g. "make it purple", "change the title to ...")
+  if (spec.instantEdit) {
+    canvasHtml.value = spec.html
+    canvasTitle.value = extractTitleFromHtml(spec.html)
+    canvasTab.value = 'preview'
+    const idx = messages.value.push({
+      id: ++reqCounter,
+      role: 'assistant',
+      text: spec.summary,
+      sourceModel: 'LemAI Canvas',
+      meta: 'LemAI Canvas • Instant Edit',
+      streaming: false,
+      studioLink: 'canvas',
+      copied: false,
+    }) - 1
+    activeMsgIdx = idx
+    finishGeneration(spec.summary, 0, 0)
+    return
+  }
+
+  activeCanvasSpec = spec
   canvasTab.value = 'code'
+  canvasTitle.value = spec.title || 'LemAI Canvas'
   canvasHtml.value = '<!-- LemAI Canvas is building your webpage... -->'
 
   const idx = messages.value.push({
     id: ++reqCounter,
     role: 'assistant',
-    text: 'Preparing LemAI Canvas...',
+    text: `Preparing LemAI Canvas (${spec.type} • ${spec.color})...`,
     sourceModel: 'LemAI Canvas',
     meta: 'LemAI Canvas • HTML/CSS/JS',
     streaming: true,
@@ -352,17 +379,16 @@ async function runCanvasGeneration(promptText, myReqId) {
   scrollToBottom()
 
   const cfg = await resolveSecureLoadConfig(INTERNAL_CANVAS_MODEL)
-  const prompt = `# Canvas Request: ${promptText}\n<!doctype html>\n`
   worker?.postMessage({
     type: 'specialistGenerate',
     reqId: myReqId,
     slot: 'canvas',
     label: 'LemAI Canvas',
     cfg,
-    prompt,
+    prompt: spec.prompt,
     stopMarkers: ['<!-- END CANVAS -->', '</html>'],
     includeStopMarker: false,
-    params: { temperature: 0.35, topK: 35, topP: 0.92, repetitionPenalty: 1.04, maxTokens: 780 },
+    params: { temperature: 0.25, topK: 25, topP: 0.9, repetitionPenalty: 1.03, maxTokens: 1350 },
   })
 }
 
@@ -749,8 +775,8 @@ onMounted(() => {
     if (msg.type === 'specialistDone') {
       if (msg.reqId !== currentReqId) return
       if (msg.slot === 'canvas') {
-        let html = ('<!doctype html>\n' + (msg.text || '')).trim()
-        if (!/<\/html>\s*$/i.test(html)) html += '\n</body>\n</html>'
+        const html = applyCanvasPostGuard('<!doctype html>\n' + (msg.text || ''), activeCanvasSpec)
+        activeCanvasSpec = null
         canvasHtml.value = html
         canvasTitle.value = extractTitleFromHtml(html)
         canvasTab.value = 'preview'
@@ -1989,26 +2015,41 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 10px 14px;
+  gap: 8px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
 }
 
-.studio-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.studio-doc-title { font-size: 13.5px; font-weight: 600; }
+.studio-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+}
+.studio-doc-title {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 190px;
+}
 
 .studio-badge {
   font-size: 11px;
   font-weight: 700;
-  padding: 3px 9px;
+  padding: 3px 8px;
   border-radius: 999px;
   letter-spacing: 0.02em;
+  flex-shrink: 0;
 }
 .studio-badge.canvas { background: rgba(56, 189, 248, 0.16); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); }
 .studio-badge.writer { background: rgba(192, 132, 252, 0.16); color: #c084fc; border: 1px solid rgba(192, 132, 252, 0.35); }
 
-.studio-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.studio-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; flex-shrink: 0; }
 
 .seg-tabs {
   display: inline-flex;
@@ -2023,9 +2064,9 @@ onUnmounted(() => {
   background: transparent !important;
   color: var(--text-muted);
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
-  padding: 4px 10px !important;
+  padding: 3px 9px !important;
   margin: 0 !important;
   border-radius: 999px !important;
   cursor: pointer;
@@ -2033,20 +2074,21 @@ onUnmounted(() => {
 .seg-tab.active { background: var(--accent-soft) !important; color: var(--accent-bright); }
 
 .studio-btn {
-  height: 28px;
-  padding: 0 10px !important;
+  height: 27px;
+  padding: 0 8px !important;
   margin: 0 !important;
   border-radius: 8px !important;
   border: 1px solid var(--border) !important;
   background: var(--bg) !important;
   color: var(--text-muted);
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
 }
 .studio-btn:hover, .studio-btn.active { border-color: var(--border-strong) !important; color: var(--text); }
-.studio-btn.close { width: 28px; padding: 0 !important; font-size: 16px; }
+.studio-btn.close { width: 27px; padding: 0 !important; font-size: 15px; }
 
 .studio-select {
   height: 28px;
