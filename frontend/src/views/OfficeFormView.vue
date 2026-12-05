@@ -112,20 +112,10 @@ const handleUnload = () => {
 }
 
 onMounted(() => {
-  let storedName = localStorage.getItem('lemhand_office_name')
-  if (!storedName) {
-    showModal("Welcome", "Please enter your name to use this form:", "prompt", (val) => {
-      const name = val || "Anonymous"
-      localStorage.setItem('lemhand_office_name', name)
-      username.value = name
-      myUserObj.name = name
-      updateUserPresence()
-    })
-  } else {
-    username.value = storedName
-    myUserObj.name = storedName
-    updateUserPresence()
-  }
+  let storedName = localStorage.getItem('lemhand_office_name') || 'Guest';
+  username.value = storedName;
+  myUserObj.name = storedName;
+  updateUserPresence();
 
   saveToRecents()
 

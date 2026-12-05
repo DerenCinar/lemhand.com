@@ -13,7 +13,8 @@ const hideLayout = computed(() => {
   return (
     route.path.startsWith("/office") ||
     route.path.startsWith("/las") ||
-    route.path.startsWith("/app")
+    route.path.startsWith("/app") ||
+    route.path.startsWith("/pages")
   );
 });
 
@@ -113,17 +114,18 @@ onUnmounted(() => {});
 
   <footer v-if="!hideLayout" class="l-footer--sticky p-strip--highlighted">
     <nav class="row" aria-label="Footer">
-      <div class="has-cookie">
-        <p>
+      <div class="col-12 u-align-text--center" style="text-align: center">
+        <p style="margin-bottom: 0.5rem">
           LemHand is an independent student project for demonstrative and
           learning purposes.
-
+        </p>
+        <ul class="p-inline-list" style="margin-bottom: 0">
           <li class="p-inline-list__item">
             <RouterLink to="/report-bug"
               ><small>Report a bug on this site</small></RouterLink
             >
           </li>
-        </p>
+        </ul>
         <span class="u-off-screen"
           ><a href="#">Go to the top of the page</a></span
         >

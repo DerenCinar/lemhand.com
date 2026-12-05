@@ -83,13 +83,8 @@ if (showAnimations) { setTimeout(() => { isMinTimePassed = true; if (isDataLoade
 const handleUnload = () => { setDoc(doc(db, 'office', docId), { activeUsers: arrayRemove(myUserObj) }, { merge: true }).catch(() => {}) }
 
 onMounted(() => {
-  let storedName = localStorage.getItem('lemhand_office_name')
-  if (!storedName) {
-    showModal("Welcome", "Please enter your name:", "prompt", (val) => {
-      const name = val || "Anonymous"; localStorage.setItem('lemhand_office_name', name)
-      username.value = name; myUserObj.name = name; updateUserPresence()
-    })
-  } else { username.value = storedName; myUserObj.name = storedName; updateUserPresence() }
+  let storedName = localStorage.getItem('lemhand_office_name') || 'Guest'
+  username.value = storedName; myUserObj.name = storedName; updateUserPresence()
 
   saveToRecents()
   const docRef = doc(db, 'office', docId)

@@ -18,6 +18,29 @@
     <!-- Product Grid -->
     <div class="p-strip">
       <div class="row">
+        <!-- LemHand Pages -->
+        <div class="col-4">
+          <div class="p-card u-no-padding">
+            <div style="background: #1e1e1e; height: 160px; display: flex; align-items: center; justify-content: center; border-bottom: 1px solid #333;">
+              <svg viewBox="0 0 24 24" width="64" height="64" fill="none">
+                <path d="M17.5 2H6.5C5.4 2 4.5 2.9 4.5 4V20C4.5 21.1 5.4 22 6.5 22H17.5C18.6 22 19.5 21.1 19.5 20V4C19.5 2.9 18.6 2 17.5 2Z" fill="#007ACC" />
+                <path d="M8 9.5L10.5 12L8 14.5" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                <path d="M12 15H15.5" stroke="white" stroke-width="2" stroke-linecap="round" />
+              </svg>
+            </div>
+            <div class="p-card__inner">
+              <span class="p-chip is-readonly is-inline u-sv1">Developer</span>
+              <h3>LemHand Pages</h3>
+              <p class="p-card__content">
+                VS Code Web environment. Build HTML, CSS, and JS web apps and share projects instantly with a link.
+              </p>
+              <div class="p-card__footer">
+                <RouterLink to="/pages" class="p-button">Launch Pages</RouterLink>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- LemHand Internet -->
         <div class="col-4">
           <div class="p-card u-no-padding">

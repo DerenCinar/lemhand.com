@@ -10,7 +10,17 @@ const recentDocs = ref([]);
 const activeCategory = ref("all");
 const searchQuery = ref("");
 
-const username = ref(localStorage.getItem("lemhand_office_name") || "");
+const username = ref(localStorage.getItem("lemhand_office_name") || "Guest");
+const setDisplayName = () => {
+  const current = username.value === "Guest" ? "" : username.value;
+  const name = prompt("Enter your display name:", current);
+  if (name !== null) {
+    const val = name.trim() || "Guest";
+    username.value = val;
+    localStorage.setItem("lemhand_office_name", val);
+  }
+  accountMenuOpen.value = false;
+};
 const loginModal = ref(false);
 const accountMenuOpen = ref(false);
 const settingsModalOpen = ref(false);
@@ -53,10 +63,18 @@ const icons = {
   word: `<img src="/1.svg" alt="Word" style="width: 100%; height: 100%; object-fit: contain;">`,
   sheets: `<img src="/2.svg" alt="Sheets" style="width: 100%; height: 100%; object-fit: contain;">`,
   present: `<img src="/3.svg" alt="Presentations" style="width: 100%; height: 100%; object-fit: contain;">`,
+  pages: `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M17.5 2H6.5C5.4 2 4.5 2.9 4.5 4V20C4.5 21.1 5.4 22 6.5 22H17.5C18.6 22 19.5 21.1 19.5 20V4C19.5 2.9 18.6 2 17.5 2Z" fill="#007ACC"/><path d="M8 9.5L10.5 12L8 14.5" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 15H15.5" stroke="white" stroke-width="1.8" stroke-linecap="round"/></svg>`,
   form: `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M14 2H6C4.89543 2 4 2.89543 4 4V20C4 21.1046 4.89543 22 6 22H18C19.1046 22 20 21.1046 20 20V8L14 2Z" fill="#7b2cbf"/><path d="M14 2V8H20L14 2Z" fill="#5a1e8a"/><text x="8" y="18" fill="white" font-size="10" font-weight="bold" font-family="Arial">F</text></svg>`,
 };
 
 const templates = [
+  {
+    id: "blank-pages",
+    name: "LemHand Pages",
+    type: "pages",
+    icon: icons.pages,
+    description: "Code & share web apps (VS Code Web)",
+  },
   {
     id: "blank-word",
     name: "Blank Document",
@@ -125,7 +143,7 @@ onMounted(() => {
   }
 
   if (!username.value) {
-    loginModal.value = true;
+    username.value = "Guest";
   }
   const stored = localStorage.getItem("lemhand_office_recents");
   if (stored) {
@@ -150,10 +168,11 @@ const filteredDocs = computed(() => {
 });
 
 const createNew = async (template) => {
-  if (!username.value) {
-    loginModal.value = true;
+  if (template.type === "pages") {
+    router.push(`/pages/${Date.now().toString(36) + Math.random().toString(36).substr(2, 5)}`);
     return;
   }
+
   const id = Date.now().toString(36) + Math.random().toString(36).substr(2, 5);
 
   // Basic content mapping for templates
@@ -235,10 +254,11 @@ const createNew = async (template) => {
 };
 
 const openDoc = (doc) => {
-  if (!username.value) {
-    loginModal.value = true;
+  if (doc.type === "pages") {
+    router.push(`/pages/${doc.id}`);
     return;
   }
+
   router.push(`/office/${doc.type}/${doc.id}`);
 };
 
@@ -481,8 +501,8 @@ const saveSettings = () => {
                   <a
                     href="#"
                     class="p-navigation__dropdown-item"
-                    @click.prevent="logout"
-                    >Sign Out</a
+                    @click.prevent="setDisplayName"
+                    >Change Display Name</a
                   >
                 </li>
               </ul>

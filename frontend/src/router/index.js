@@ -88,6 +88,24 @@ const router = createRouter({
         meta: { title: 'Spreadsheet | LemHand Office' }
       },
       {
+        path: '/pages',
+        name: 'pages-new',
+        component: () => import('../views/PagesView.vue'),
+        meta: { title: 'LemHand Pages | VS Code Web', description: 'Create and share web projects with LemHand Pages.' }
+      },
+      {
+        path: '/pages/:id',
+        name: 'pages-project',
+        component: () => import('../views/PagesView.vue'),
+        meta: { title: 'LemHand Pages | VS Code Web', description: 'Create and share web projects with LemHand Pages.' }
+      },
+      {
+        path: '/office/pages/:id',
+        name: 'office-pages',
+        component: () => import('../views/PagesView.vue'),
+        meta: { title: 'LemHand Pages | VS Code Web' }
+      },
+      {
         path: '/office/present/:id',
         name: 'office-present',
         component: () => import('../views/OfficePresentView.vue'),
@@ -144,6 +162,12 @@ const router = createRouter({
         meta: { title: 'LemHand Studios | LemHand' }
       },
       {
+        path: '/ai',
+        name: 'ai',
+        component: () => import('../views/ai.vue'),
+        meta: { title: 'LemAI / miniGPT' }
+      },
+      {
         path: '/blog/:id',
         name: 'blog-post',
         component: () => import('../views/BlogPostView.vue'),
@@ -161,7 +185,7 @@ const router = createRouter({
   }
 })
 
-export const isOfficeUnderConstruction = true;
+export const isOfficeUnderConstruction = false;
 
 router.beforeEach((to, from, next) => {
   // SEO Titles
