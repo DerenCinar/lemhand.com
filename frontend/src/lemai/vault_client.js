@@ -47,7 +47,7 @@ export const INTERNAL_CANVAS_MODEL = {
   id: "lemai-canvas",
   name: "LemAI Canvas",
   bytes: 15320000,
-  v: 2,
+  v: 3,
   shards: ["lemai-canvas.lmai"],
 };
 

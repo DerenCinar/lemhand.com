@@ -15,7 +15,7 @@ import {
   MODEL_CATALOG,
   resolveSecureLoadConfig,
 } from '../lemai/vault_client.js'
-import { analyzeCanvasRequest, applyCanvasPostGuard } from '../lemai/canvas_helper.js'
+import { analyzeCanvasRequest, applyCanvasPostGuard, enrichCanvasSpecWithFacts } from '../lemai/canvas_helper.js'
 
 const THINKING_PRESETS = {
   low: { label: 'Low', temperature: 0.35, topK: 40, topP: 0.9, repetitionPenalty: 1.15, maxTokens: 90, rag: false, ragChars: 280 },
@@ -477,7 +477,7 @@ async function runCanvasGeneration(promptText, myReqId) {
   const idx = messages.value.push({
     id: ++reqCounter,
     role: 'assistant',
-    text: `Preparing LemAI Canvas (${spec.type} • ${spec.color})...`,
+    text: `Preparing LemAI Canvas (${spec.layout} • ${spec.color})...`,
     sourceModel: 'LemAI Canvas',
     meta: 'LemAI Canvas • HTML/CSS/JS',
     streaming: true,
@@ -487,6 +487,11 @@ async function runCanvasGeneration(promptText, myReqId) {
   activeMsgIdx = idx
   activeSpecialistSlot = 'canvas'
   scrollToBottom()
+
+  if (knobRag.value && spec.layout === 'topic') {
+    await enrichCanvasSpecWithFacts(spec, lookupOnlineFacts)
+    activeCanvasSpec = spec
+  }
 
   const cfg = await resolveSecureLoadConfig(INTERNAL_CANVAS_MODEL)
   worker?.postMessage({
@@ -498,7 +503,7 @@ async function runCanvasGeneration(promptText, myReqId) {
     prompt: spec.prompt,
     stopMarkers: ['<!-- END CANVAS -->', '</html>'],
     includeStopMarker: false,
-    params: { temperature: 0.25, topK: 25, topP: 0.9, repetitionPenalty: 1.03, maxTokens: 1350 },
+    params: { temperature: 0.22, topK: 20, topP: 0.9, repetitionPenalty: 1.02, maxTokens: 1650 },
   })
 }
 
