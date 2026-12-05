@@ -14,7 +14,8 @@ const hideLayout = computed(() => {
     route.path.startsWith("/office") ||
     route.path.startsWith("/las") ||
     route.path.startsWith("/app") ||
-    route.path.startsWith("/pages")
+    route.path.startsWith("/pages") ||
+    route.path.startsWith("/ai")
   );
 });
 
