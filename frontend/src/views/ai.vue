@@ -7,7 +7,9 @@ import {
   extractPythonToolCode,
   runSandboxedPython,
   shouldUsePythonTool,
+  synthesizeMathPythonTool,
 } from '../lemai/py_runner.js'
+import { readUploadedFile } from '../lemai/file_reader.js'
 import {
   INTERNAL_CANVAS_MODEL,
   INTERNAL_PY_MODEL,
@@ -42,9 +44,17 @@ const theme = ref(localStorage.getItem('lemai_theme') || 'dark')
 const isLanding = ref(true)
 const showPlusMenu = ref(false)
 const showModels = ref(false)
-const activeRailPanel = ref(null) // null | 'search' | 'apps' | 'settings'
+const showLegacyModels = ref(false)
+const sidebarExpanded = ref(false)
+const activeRailPanel = ref(null) // null | 'search' | 'settings'
 const searchQuery = ref('')
 const searchInputRef = ref(null)
+
+// File / Code / PDF attachments
+const attachments = ref([])
+const fileInputRef = ref(null)
+const codeInputRef = ref(null)
+const pdfInputRef = ref(null)
 
 // Saved chat history for sidebar Search & switching
 const CHATS_KEY = 'lemai_saved_chats_v1'
@@ -175,6 +185,9 @@ const rubricChecklist = computed(() => {
   })
 })
 
+const currentModels = computed(() => models.filter((m) => !m.legacy))
+const legacyModels = computed(() => models.filter((m) => m.legacy))
+
 const activeModelShortName = computed(() => {
   return String(activeModel.value?.name || '1.5 Mini').replace(/^LemAI\s+/i, '')
 })
@@ -224,9 +237,46 @@ function closePopovers() {
   activeRailPanel.value = null
 }
 
+function toggleLibrarySidebar() {
+  showPlusMenu.value = false
+  showModels.value = false
+  activeRailPanel.value = null
+  sidebarExpanded.value = !sidebarExpanded.value
+}
+
+function onSidebarMouseLeave() {
+  if (sidebarExpanded.value) {
+    sidebarExpanded.value = false
+  }
+}
+
+function triggerUpload(kind) {
+  showPlusMenu.value = false
+  if (kind === 'code') codeInputRef.value?.click()
+  else if (kind === 'pdf') pdfInputRef.value?.click()
+  else fileInputRef.value?.click()
+}
+
+async function onFileSelected(ev, kind) {
+  const files = Array.from(ev?.target?.files || [])
+  for (const f of files) {
+    try {
+      const parsed = await readUploadedFile(f, kind)
+      attachments.value.push(parsed)
+    } catch { /* ignore unreadable file */ }
+  }
+  if (ev?.target) ev.target.value = ''
+  nextTick(() => inputRef.value?.focus())
+}
+
+function removeAttachment(id) {
+  attachments.value = attachments.value.filter((a) => a.id !== id)
+}
+
 function toggleRailPanel(panel) {
   showPlusMenu.value = false
   showModels.value = false
+  sidebarExpanded.value = false
   activeRailPanel.value = activeRailPanel.value === panel ? null : panel
   if (activeRailPanel.value === 'search') {
     nextTick(() => searchInputRef.value?.focus())
@@ -574,7 +624,11 @@ async function sendMessage(overrideText = null) {
   }
 
   let rawText = (overrideText !== null ? overrideText : inputText.value).trim()
-  if (!rawText) return
+  const turnAttachments = attachments.value.slice()
+  if (!rawText && !turnAttachments.length) return
+  if (!rawText && turnAttachments.length) {
+    rawText = `Please analyze the attached ${turnAttachments.length === 1 ? turnAttachments[0].name : 'files'}.`
+  }
 
   // Parse inline slash commands: "/canvas ...", "/write ...", "/python ...", "/clear"
   let modeForTurn = activeMode.value
@@ -612,13 +666,23 @@ async function sendMessage(overrideText = null) {
   if (!modeForTurn && !modelReady.value) return
 
   inputText.value = ''
+  attachments.value = []
   nextTick(autoGrow)
   closePopovers()
+  sidebarExpanded.value = false
   isLanding.value = false
 
-  const displayPrompt = modeForTurn ? `[${modeForTurn.toUpperCase()}] ${rawText}` : rawText
+  const attPrefix = turnAttachments.length
+    ? turnAttachments.map((a) => `[${a.badge}: ${a.name}]`).join(' ') + '\n'
+    : ''
+  const attContext = turnAttachments.length
+    ? '\n\n' + turnAttachments.map((a) => `--- Attached ${a.badge}: ${a.name} ---\n${a.content.slice(0, 1400)}`).join('\n\n')
+    : ''
+
+  const displayPrompt = attPrefix + (modeForTurn ? `[${modeForTurn.toUpperCase()}] ${rawText}` : rawText)
+  const fullPromptText = rawText + attContext
   messages.value.push({ id: ++reqCounter, role: 'user', text: displayPrompt })
-  chatHistory.push({ role: 'User', text: rawText })
+  chatHistory.push({ role: 'User', text: fullPromptText })
   scrollToBottom()
 
   const myReqId = ++reqCounter
@@ -674,6 +738,21 @@ async function sendMessage(overrideText = null) {
     scrollToBottom()
 
     try {
+      // 1. Check algebraic/geometric/calculus Python synthesizer first (line intersections, systems, quadratics, slope, derivatives)
+      const synthCode = synthesizeMathPythonTool(rawText)
+      if (synthCode) {
+        messages.value[idx].text = 'Running generated Python math tool in sandbox...'
+        const execRes = await runSandboxedPython(synthCode, rawText)
+        if (currentReqId !== myReqId || !generating.value) return
+        if (execRes.ok) {
+          messages.value[idx].pyCode = synthCode
+          messages.value[idx].meta = `${activeModel.value.name} • Created Python Tool`
+          finishGeneration(execRes.result, 0, 0)
+          return
+        }
+      }
+
+      // 2. Otherwise ask neural LemAI-Py specialist to synthesize the Python tool
       const pyCfg = await resolveSecureLoadConfig(INTERNAL_PY_MODEL)
       const pyGen = await new Promise((resolve) => {
         pendingPyResolve = { reqId: myReqId, resolve }
@@ -953,11 +1032,17 @@ onUnmounted(() => {
 
 <template>
   <div class="lemai-root" :class="{ 'is-landing': isLanding, 'has-studio': Boolean(studioMode) }" :data-lemai-theme="theme">
-    <!-- LEFT VERTICAL SIDEBAR RAIL (matches mockup) -->
-    <aside class="sidebar-rail" @click.stop>
+    <!-- LEFT VERTICAL SIDEBAR RAIL (Library click expands wider; mouseleave closes) -->
+    <aside
+      class="sidebar-rail"
+      :class="{ expanded: sidebarExpanded }"
+      @mouseleave="onSidebarMouseLeave"
+      @click.stop
+    >
       <div class="rail-top">
         <button type="button" class="rail-logo-btn" title="LemAI — New Chat" @click="newChat">
           <img :src="lemaiLogo" alt="LemAI" class="rail-logo" />
+          <span v-if="sidebarExpanded" class="rail-brand-text">LemAI</span>
         </button>
 
         <div class="rail-divider" aria-hidden="true"></div>
@@ -975,6 +1060,7 @@ onUnmounted(() => {
             <line x1="17.5" y1="4.7" x2="17.5" y2="8.3"/>
             <line x1="15.7" y1="6.5" x2="19.3" y2="6.5"/>
           </svg>
+          <span v-if="sidebarExpanded" class="rail-label">New Chat</span>
         </button>
 
         <!-- Search Chats -->
@@ -989,15 +1075,16 @@ onUnmounted(() => {
             <circle cx="11" cy="11" r="7"/>
             <line x1="20" y1="20" x2="16.2" y2="16.2"/>
           </svg>
+          <span v-if="sidebarExpanded" class="rail-label">Search</span>
         </button>
 
-        <!-- Apps / Tools Grid (Canvas, Writer, Python) -->
+        <!-- Library (4-boxes: click to widen sidebar and list recent chats; mouseleave closes) -->
         <button
           type="button"
           class="rail-icon-btn"
-          :class="{ active: activeRailPanel === 'apps' || Boolean(studioMode) }"
-          title="LemAI Tools (Canvas, Writer, Python)"
-          @click="toggleRailPanel('apps')"
+          :class="{ active: sidebarExpanded }"
+          title="Library — Recent Chats"
+          @click="toggleLibrarySidebar"
         >
           <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3.5" y="3.5" width="7" height="7" rx="1.4"/>
@@ -1005,7 +1092,28 @@ onUnmounted(() => {
             <rect x="3.5" y="13.5" width="7" height="7" rx="1.4"/>
             <rect x="13.5" y="13.5" width="7" height="7" rx="1.4"/>
           </svg>
+          <span v-if="sidebarExpanded" class="rail-label">Library</span>
         </button>
+      </div>
+
+      <!-- Expanded Library Recent Chats List -->
+      <div v-if="sidebarExpanded" class="rail-library">
+        <div class="rail-section-label">Recent Chats</div>
+        <div v-if="!savedChats.length" class="rail-empty">
+          No recent chats yet. Start a conversation!
+        </div>
+        <div v-else class="rail-chat-list">
+          <div
+            v-for="c in savedChats"
+            :key="c.id"
+            class="rail-chat-item"
+            :class="{ current: c.id === currentChatId }"
+            @click="loadSavedChat(c); sidebarExpanded = false"
+          >
+            <span class="rail-chat-title">{{ c.title }}</span>
+            <button type="button" class="chat-del-btn" title="Delete chat" @click.stop="deleteSavedChat(c.id)">×</button>
+          </div>
+        </div>
       </div>
 
       <div class="rail-bottom">
@@ -1021,11 +1129,12 @@ onUnmounted(() => {
             <circle cx="12" cy="12" r="3.2"/>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
           </svg>
+          <span v-if="sidebarExpanded" class="rail-label">Settings</span>
         </button>
       </div>
     </aside>
 
-    <!-- SIDEBAR SLIDE-OUT DRAWER: SEARCH / APPS / SETTINGS -->
+    <!-- SIDEBAR SLIDE-OUT DRAWER: SEARCH / SETTINGS -->
     <div v-if="activeRailPanel" class="rail-drawer" :class="'drawer-' + activeRailPanel" @click.stop>
       <template v-if="activeRailPanel === 'search'">
         <div class="drawer-head">
@@ -1056,30 +1165,6 @@ onUnmounted(() => {
             </div>
             <button type="button" class="chat-del-btn" title="Delete chat" @click.stop="deleteSavedChat(c.id)">×</button>
           </div>
-        </div>
-      </template>
-
-      <template v-else-if="activeRailPanel === 'apps'">
-        <div class="drawer-head">
-          <strong>LemAI Apps &amp; Tools</strong>
-          <button type="button" class="copy-btn" @click="activeRailPanel = null">×</button>
-        </div>
-        <div class="drawer-apps-list">
-          <button type="button" class="app-card-btn" :class="{ active: activeMode === 'canvas' || studioMode === 'canvas' }" @click="activateToolMode('canvas')">
-            <span class="app-card-tag canvas">HTML / CSS / JS</span>
-            <strong>LemAI Canvas</strong>
-            <small>Build interactive webpages &amp; apps live in split-screen (/canvas)</small>
-          </button>
-          <button type="button" class="app-card-btn" :class="{ active: activeMode === 'writer' || studioMode === 'writer' }" @click="activateToolMode('writer')">
-            <span class="app-card-tag writer">Rubric + Essay</span>
-            <strong>LemAI Writer</strong>
-            <small>Draft essays, stories, reports &amp; emails following a rubric (/write)</small>
-          </button>
-          <button type="button" class="app-card-btn" :class="{ active: activeMode === 'python' }" @click="activateToolMode('python')">
-            <span class="app-card-tag python">Pyodide Sandbox</span>
-            <strong>LemAI-Py Tool Maker</strong>
-            <small>Write &amp; run custom Python scripts directly in your browser (/python)</small>
-          </button>
         </div>
       </template>
 
@@ -1237,55 +1322,68 @@ onUnmounted(() => {
                 </button>
               </div>
 
-              <!-- Unified '+' Menu: Quick Tools + Generation Knobs -->
-              <div v-if="showPlusMenu" class="knobs-popover">
-                <div class="knobs-head">
-                  <strong>Tools &amp; Knobs</strong>
-                  <button type="button" class="copy-btn" @click="closePopovers">Done</button>
-                </div>
+              <!-- Hidden File Inputs for '+' Upload Menu -->
+              <input ref="fileInputRef" type="file" multiple class="sr-file-input" @change="onFileSelected($event, 'file')" />
+              <input ref="codeInputRef" type="file" multiple accept=".js,.ts,.jsx,.tsx,.vue,.py,.html,.css,.scss,.json,.c,.cpp,.h,.java,.cs,.go,.rs,.rb,.php,.sql,.sh,.yaml,.yml,.xml,.md" class="sr-file-input" @change="onFileSelected($event, 'code')" />
+              <input ref="pdfInputRef" type="file" multiple accept=".pdf,application/pdf" class="sr-file-input" @change="onFileSelected($event, 'pdf')" />
 
+              <!-- '+' Upload & Tools Menu (Files, Code, PDFs + Quick Tools) -->
+              <div v-if="showPlusMenu" class="upload-popover">
+                <div class="pop-section-title">Upload to LemAI</div>
+                <button type="button" class="upload-opt" @click="triggerUpload('file')">
+                  <span class="upload-ico">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                  </span>
+                  <span class="upload-info">
+                    <strong>Upload Files</strong>
+                    <small>Text, docs, CSV, JSON, images</small>
+                  </span>
+                </button>
+                <button type="button" class="upload-opt" @click="triggerUpload('code')">
+                  <span class="upload-ico code">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                  </span>
+                  <span class="upload-info">
+                    <strong>Upload Code</strong>
+                    <small>JS, Python, HTML, CSS, Vue, C++</small>
+                  </span>
+                </button>
+                <button type="button" class="upload-opt" @click="triggerUpload('pdf')">
+                  <span class="upload-ico pdf">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
+                  </span>
+                  <span class="upload-info">
+                    <strong>Upload PDF</strong>
+                    <small>Extract &amp; analyze PDF text locally</small>
+                  </span>
+                </button>
+
+                <div class="pop-divider"></div>
+                <div class="pop-section-title">Tools</div>
                 <div class="tool-quick-grid">
                   <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'canvas' }" @click="activateToolMode('canvas')">
                     <strong>Canvas</strong>
-                    <small>HTML / CSS / JS</small>
+                    <small>Webpages</small>
                   </button>
                   <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'writer' }" @click="activateToolMode('writer')">
                     <strong>Writer</strong>
-                    <small>Essays &amp; Rubric</small>
+                    <small>Essays</small>
                   </button>
                   <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'python' }" @click="activateToolMode('python')">
                     <strong>Python</strong>
-                    <small>Run Code Tool</small>
+                    <small>Math/Code</small>
                   </button>
                 </div>
-
-                <div class="pop-divider"></div>
-
-                <div class="knob-row">
-                  <div class="knob-row-top"><span>Creativity (Temperature)</span><output>{{ Number(knobTemp).toFixed(2) }}</output></div>
-                  <input v-model.number="knobTemp" type="range" min="0" max="1.4" step="0.05">
-                </div>
-                <div class="knob-row">
-                  <div class="knob-row-top"><span>Max Reply Length</span><output>{{ knobLen }} tok</output></div>
-                  <input v-model.number="knobLen" type="range" min="30" max="360" step="10">
-                </div>
-                <label class="knob-check">
-                  <input v-model="knobRag" type="checkbox">
-                  <span>Live Knowledge &amp; Weather Lookup</span>
-                </label>
-                <label class="knob-check">
-                  <input v-model="knobPyTools" type="checkbox">
-                  <span>Auto Internal Python Tool (LemAI-Py)</span>
-                </label>
               </div>
 
-              <!-- Model & Thinking Popover -->
+              <!-- Compact Model & Legacy Models Popover -->
               <div v-if="showModels" class="model-popover">
                 <button
-                  v-for="m in models"
+                  v-for="m in currentModels"
                   :key="m.id"
                   type="button"
                   class="model-opt"
+                  :class="{ selected: activeModel.id === m.id }"
                   @click="selectModel(m)"
                 >
                   <span class="model-opt-check">{{ activeModel.id === m.id ? '✓' : '' }}</span>
@@ -1296,13 +1394,47 @@ onUnmounted(() => {
                 </button>
 
                 <div class="pop-divider"></div>
+
+                <!-- Collapsible Legacy LemAI 1.0 Models -->
+                <button type="button" class="legacy-toggle" @click="showLegacyModels = !showLegacyModels">
+                  <span>Legacy Models (LemAI 1.0)</span>
+                  <span>{{ showLegacyModels ? '▾' : '▸' }}</span>
+                </button>
+                <div v-if="showLegacyModels" class="legacy-list">
+                  <button
+                    v-for="m in legacyModels"
+                    :key="m.id"
+                    type="button"
+                    class="model-opt"
+                    :class="{ selected: activeModel.id === m.id }"
+                    @click="selectModel(m)"
+                  >
+                    <span class="model-opt-check">{{ activeModel.id === m.id ? '✓' : '' }}</span>
+                    <span class="model-opt-info">
+                      <strong>{{ m.name }}</strong>
+                      <small>{{ m.subtitle }}</small>
+                    </span>
+                  </button>
+                </div>
+
+                <div class="pop-divider"></div>
                 <div class="pop-thinking-row">
-                  <span>Thinking level</span>
+                  <span>Thinking</span>
                   <div class="think-pills" role="group" aria-label="Thinking level">
                     <button type="button" class="think-pill" :class="{ active: thinkingLevel === 'low' }" @click="setThinking('low')">Low</button>
                     <button type="button" class="think-pill" :class="{ active: thinkingLevel === 'medium' }" @click="setThinking('medium')">Med</button>
                     <button type="button" class="think-pill" :class="{ active: thinkingLevel === 'high' }" @click="setThinking('high')">High</button>
                   </div>
+                </div>
+              </div>
+
+              <!-- Attached File / Code / PDF Chips -->
+              <div v-if="attachments.length" class="attachment-strip">
+                <div v-for="att in attachments" :key="att.id" class="attachment-chip">
+                  <span class="att-badge" :class="'att-' + att.badge.toLowerCase()">{{ att.badge }}</span>
+                  <span class="att-name">{{ att.name }}</span>
+                  <span class="att-size">{{ att.sizeLabel }}</span>
+                  <button type="button" class="att-x" title="Remove attachment" @click="removeAttachment(att.id)">×</button>
                 </div>
               </div>
 
@@ -1533,10 +1665,13 @@ onUnmounted(() => {
 .lemai-root label,
 .lemai-root h1,
 .lemai-root p,
+.lemai-root small,
+.lemai-root strong,
 .lemai-root pre,
 .lemai-root details,
 .lemai-root summary {
   margin: 0;
+  padding: 0;
   min-height: 0;
   min-width: 0;
   max-width: none;
@@ -1571,7 +1706,7 @@ onUnmounted(() => {
   --shadow: 0 12px 34px rgba(16, 40, 26, 0.12);
 }
 
-/* ---------- Left Vertical Sidebar Rail ---------- */
+/* ---------- Left Vertical Sidebar Rail (Click Library to widen; mouseleave closes) ---------- */
 .sidebar-rail {
   width: 58px;
   flex-shrink: 0;
@@ -1583,7 +1718,16 @@ onUnmounted(() => {
   justify-content: space-between;
   padding: 14px 0 18px;
   z-index: 35;
-  border-right: 1px solid rgba(255, 255, 255, 0.05);
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  transition: width 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), padding 0.2s ease;
+  overflow: hidden;
+}
+
+.sidebar-rail.expanded {
+  width: 268px;
+  align-items: stretch;
+  padding: 14px 10px 18px;
+  box-shadow: 8px 0 30px rgba(0, 0, 0, 0.48);
 }
 
 .rail-top,
@@ -1591,10 +1735,16 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
+  flex-shrink: 0;
+}
+
+.sidebar-rail.expanded .rail-top,
+.sidebar-rail.expanded .rail-bottom {
+  align-items: stretch;
 }
 
 .rail-top {
-  gap: 12px;
+  gap: 10px;
 }
 
 .rail-logo-btn {
@@ -1605,15 +1755,22 @@ onUnmounted(() => {
   border: none !important;
   border-radius: 10px !important;
   background: transparent !important;
-  display: grid;
-  place-items: center;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 10px;
   cursor: pointer;
-  transition: transform 0.15s ease, background 0.15s ease;
+  transition: background 0.15s ease;
+}
+
+.sidebar-rail.expanded .rail-logo-btn {
+  width: 100% !important;
+  justify-content: flex-start !important;
+  padding: 0 8px !important;
 }
 
 .rail-logo-btn:hover {
   background: var(--rail-hover) !important;
-  transform: scale(1.04);
 }
 
 .rail-logo {
@@ -1621,6 +1778,15 @@ onUnmounted(() => {
   height: 34px;
   object-fit: contain;
   display: block;
+  flex-shrink: 0;
+}
+
+.rail-brand-text {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--rail-fg);
+  letter-spacing: -0.02em;
+  white-space: nowrap;
 }
 
 .rail-divider {
@@ -1628,8 +1794,13 @@ onUnmounted(() => {
   height: 2px;
   border-radius: 2px;
   background: var(--rail-fg);
-  opacity: 0.82;
-  margin: 2px 0 6px;
+  opacity: 0.78;
+  margin: 2px 0 4px;
+}
+
+.sidebar-rail.expanded .rail-divider {
+  width: 100%;
+  opacity: 0.18;
 }
 
 .rail-icon-btn {
@@ -1641,10 +1812,25 @@ onUnmounted(() => {
   border-radius: 11px !important;
   background: transparent !important;
   color: var(--rail-fg);
-  display: grid;
-  place-items: center;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 11px;
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease;
+}
+
+.sidebar-rail.expanded .rail-icon-btn {
+  width: 100% !important;
+  height: 38px !important;
+  justify-content: flex-start !important;
+  padding: 0 10px !important;
+}
+
+.rail-label {
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 
 .rail-icon-btn:hover,
@@ -1656,6 +1842,80 @@ onUnmounted(() => {
 .lemai-root[data-lemai-theme="light"] .rail-icon-btn:hover,
 .lemai-root[data-lemai-theme="light"] .rail-icon-btn.active {
   color: #0e7c3a;
+}
+
+/* Expanded Library Recent Chats Section inside Sidebar */
+.rail-library {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin: 12px 0;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.lemai-root[data-lemai-theme="light"] .rail-library {
+  border-top-color: rgba(15, 35, 24, 0.12);
+}
+
+.rail-section-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: rgba(255, 255, 255, 0.55);
+  padding: 0 8px 8px;
+}
+
+.lemai-root[data-lemai-theme="light"] .rail-section-label {
+  color: var(--text-muted);
+}
+
+.rail-empty {
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.52);
+  padding: 10px 8px;
+  line-height: 1.4;
+}
+
+.lemai-root[data-lemai-theme="light"] .rail-empty {
+  color: var(--text-muted);
+}
+
+.rail-chat-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rail-chat-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 9px;
+  color: var(--rail-fg);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.rail-chat-item:hover,
+.rail-chat-item.current {
+  background: var(--rail-hover);
+}
+
+.rail-chat-title {
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 /* ---------- Sidebar Slide-Out Drawer (Search / Apps / Settings) ---------- */
@@ -2355,87 +2615,219 @@ onUnmounted(() => {
   border: 1px solid var(--border);
 }
 
-/* ---------- Popovers ---------- */
-.model-popover {
+/* ---------- Hidden File Inputs & Attachment Chips ---------- */
+.sr-file-input {
+  display: none !important;
+}
+
+.attachment-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 0 6px;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 4px 7px;
+  border-radius: 999px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-strong);
+  font-size: 12px;
+  color: var(--text);
+  max-width: 240px;
+}
+
+.att-badge {
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  flex-shrink: 0;
+}
+.att-badge.att-code { background: rgba(56, 189, 248, 0.18); color: #38bdf8; }
+.att-badge.att-pdf { background: rgba(248, 113, 113, 0.18); color: #f87171; }
+
+.att-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+.att-size { font-size: 11px; color: var(--text-muted); flex-shrink: 0; }
+.att-x {
+  border: none !important;
+  background: transparent !important;
+  color: var(--text-muted);
+  font-size: 14px;
+  padding: 0 2px !important;
+  margin: 0 !important;
+  cursor: pointer;
+  line-height: 1;
+}
+.att-x:hover { color: #f87171; }
+
+/* ---------- '+' Upload & Tools Popover ---------- */
+.upload-popover {
   position: absolute;
   bottom: calc(100% + 10px);
-  right: 42px;
-  width: 280px;
+  left: 0;
+  width: min(275px, 100%);
   padding: 8px;
-  border-radius: 18px;
+  border-radius: 16px;
   background: var(--bg-popover);
   border: 1px solid var(--border);
   box-shadow: var(--shadow);
-  z-index: 40;
+  z-index: 42;
+}
+
+.upload-opt {
+  width: 100% !important;
+  height: auto !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 10px;
+  padding: 7px 8px !important;
+  margin: 0 !important;
+  border: none !important;
+  border-radius: 10px !important;
+  background: transparent !important;
+  color: var(--text);
+  font-family: inherit;
+  text-align: left !important;
+  cursor: pointer;
+}
+.upload-opt:hover { background: var(--bg-pill-hover) !important; }
+
+.upload-ico {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.upload-ico.code { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
+.upload-ico.pdf { background: rgba(248, 113, 113, 0.16); color: #f87171; }
+
+.upload-info {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.2;
+  gap: 1px;
+}
+.upload-info strong { font-size: 13px; font-weight: 600; }
+.upload-info small { font-size: 11px; color: var(--text-muted); }
+
+/* ---------- Compact Model Popover (strict Vanilla CSS isolation) ---------- */
+.model-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 46px;
+  width: 256px;
+  max-height: 270px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 14px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  z-index: 42;
 }
 
 .model-opt {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 10px !important;
+  width: 100% !important;
+  height: auto !important;
+  min-height: 0 !important;
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 8px !important;
+  padding: 5px 8px !important;
   margin: 0 !important;
-  border-radius: 12px !important;
+  border-radius: 9px !important;
   border: none !important;
-  background: transparent;
+  background: transparent !important;
   color: var(--text);
   font-family: inherit;
-  text-align: left;
+  text-align: left !important;
   cursor: pointer;
 }
-.model-opt:hover { background: var(--bg-pill-hover); }
-.model-opt-check { width: 16px; color: var(--accent-bright); font-weight: 700; font-size: 13px; flex-shrink: 0; text-align: center; }
-.model-opt-info { display: flex; flex-direction: column; line-height: 1.25; }
-.model-opt-info strong { font-size: 13.5px; font-weight: 600; }
-.model-opt-info small { font-size: 11.5px; color: var(--text-muted); }
+.model-opt:hover,
+.model-opt.selected { background: var(--bg-pill-hover) !important; }
+.model-opt-check { width: 14px; color: var(--accent-bright); font-weight: 700; font-size: 12px; flex-shrink: 0; text-align: center; }
+.model-opt-info { display: flex; flex-direction: column; align-items: flex-start; line-height: 1.18 !important; gap: 1px; min-width: 0; }
+.model-opt-info strong { font-size: 12.5px; font-weight: 600; color: var(--text); margin: 0 !important; padding: 0 !important; line-height: 1.2 !important; }
+.model-opt-info small { font-size: 10.5px; color: var(--text-muted); margin: 0 !important; padding: 0 !important; line-height: 1.2 !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 205px; }
 
-.pop-divider { height: 1px; background: var(--border); margin: 8px 4px; }
-.pop-thinking-row { padding: 6px 8px 4px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.pop-thinking-row span { font-size: 12.5px; font-weight: 600; }
-
-.think-pills { display: inline-flex; gap: 3px; background: var(--bg); padding: 3px; border-radius: 999px; border: 1px solid var(--border); }
-.think-pill {
+.legacy-toggle {
+  width: 100% !important;
+  height: auto !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  padding: 5px 8px !important;
+  margin: 0 !important;
   border: none !important;
-  background: transparent;
+  border-radius: 8px !important;
+  background: transparent !important;
   color: var(--text-muted);
   font-family: inherit;
   font-size: 11.5px;
   font-weight: 600;
-  padding: 4px 9px !important;
+  cursor: pointer;
+}
+.legacy-toggle:hover { background: var(--bg-pill-hover) !important; color: var(--text); }
+
+.legacy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 2px;
+}
+
+.pop-divider { height: 1px; background: var(--border); margin: 5px 4px; }
+.pop-thinking-row { padding: 4px 6px 2px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.pop-thinking-row span { font-size: 12px; font-weight: 600; color: var(--text-muted); }
+
+.think-pills { display: inline-flex; gap: 2px; background: var(--bg); padding: 2px; border-radius: 999px; border: 1px solid var(--border); }
+.think-pill {
+  border: none !important;
+  background: transparent !important;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px !important;
   margin: 0 !important;
   border-radius: 999px !important;
   cursor: pointer;
 }
-.think-pill.active { background: var(--accent-soft); color: var(--accent-bright); box-shadow: inset 0 0 0 1px var(--border-strong) !important; }
-
-.knobs-popover {
-  position: absolute;
-  bottom: calc(100% + 10px);
-  left: 0;
-  width: min(340px, 100%);
-  padding: 14px 16px;
-  border-radius: 18px;
-  background: var(--bg-popover);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow);
-  z-index: 40;
-}
-
-.knobs-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.think-pill.active { background: var(--accent-soft) !important; color: var(--accent-bright); box-shadow: inset 0 0 0 1px var(--border-strong) !important; }
 
 .tool-quick-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
+  gap: 5px;
+  padding: 2px 2px 0;
 }
 
 .tool-quick-btn {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 8px 9px !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: flex-start !important;
+  gap: 1px;
+  padding: 6px 8px !important;
   margin: 0 !important;
   border-radius: 12px !important;
   border: 1px solid var(--border) !important;
