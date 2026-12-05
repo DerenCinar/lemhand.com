@@ -8,6 +8,10 @@ const STOP = new Set([
   "they","them","these","those","what","which","when","where","while","your","ours","hers","his",
   "its","not","but","can","all","any","more","most","other","some","such","only","also","than",
   "then","very","just","like","does","did","done","has","had","use","used","using","one","two",
+  // Common German stopwords so German PDFs/study guides extract real topic keywords cleanly!
+  "der","die","das","und","oder","für","mit","von","den","dem","des","ein","eine","einen","einem",
+  "einer","ist","sind","war","werden","wird","kann","können","ich","wir","sie","auf","aus","bei",
+  "nach","über","unter","nicht","auch","aber","noch","wie","wenn","dass","zum","zur","als","sich",
 ]);
 
 const EXT_LANG = {
@@ -19,7 +23,7 @@ const EXT_LANG = {
 };
 
 function tokenize(text) {
-  return (String(text || "").toLowerCase().match(/[a-z][a-z0-9'-]{2,}/g) || [])
+  return (String(text || "").toLowerCase().match(/\p{L}[\p{L}\p{N}'-]{2,}/gu) || [])
     .filter((w) => !STOP.has(w));
 }
 
@@ -123,11 +127,22 @@ function summarizeTextOrPdf(att) {
   }
 
   const words = raw.split(/\s+/).filter(Boolean);
-  const cleanFlat = raw.replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim();
-  const sentences = cleanFlat
+  const rawLines = raw
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^\[Page \d+\]$/, "").trim())
+    .filter((l) => l.length >= 14 && l.length <= 360);
+
+  const cleanFlat = raw.replace(/\[Page \d+\]/g, " ").replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim();
+  const proseSents = cleanFlat
     .split(/(?<=[.!?])\s+/)
     .map((s) => s.trim())
     .filter((s) => s.length >= 25 && s.length <= 420);
+
+  // If the PDF is a structured checklist / study guide / table (lots of short lines, few periods),
+  // summarize directly from the structured lines so nothing gets smashed into one giant run-on sentence!
+  const sentences = (proseSents.length >= 3 && proseSents.every((s) => s.length < 360))
+    ? proseSents
+    : (rawLines.length >= 3 ? rawLines : (proseSents.length ? proseSents : [cleanFlat.slice(0, 340)]));
 
   // Word frequency table (TF)
   const freq = new Map();

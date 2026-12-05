@@ -42,12 +42,25 @@ const SUGGESTIONS = [
   { label: 'Who are you and who made you?', prompt: 'Who are you and who made you?' },
 ]
 
-// UI & theme state
-const theme = ref(localStorage.getItem('lemai_theme') || 'dark')
+// UI & theme state (persisted in localStorage + cookie cache)
+function loadCachedTheme() {
+  try {
+    const ls = localStorage.getItem('lemai_theme')
+    if (ls === 'light' || ls === 'dark') return ls
+  } catch { /* ignore */ }
+  try {
+    const m = document.cookie.match(/(?:^|;\s*)lemai_theme=(light|dark)\b/)
+    if (m) return m[1]
+  } catch { /* ignore */ }
+  return 'dark'
+}
+
+const theme = ref(loadCachedTheme())
 const isLanding = ref(true)
 const showPlusMenu = ref(false)
 const showModels = ref(false)
 const showLegacyModels = ref(false)
+const showNerdSettings = ref(false)
 const sidebarExpanded = ref(false)
 const activeRailPanel = ref(null) // null | 'search' | 'settings'
 const searchQuery = ref('')
@@ -240,9 +253,19 @@ function scrollToBottom() {
   })
 }
 
+function setTheme(next) {
+  const val = next === 'light' ? 'light' : 'dark'
+  theme.value = val
+  try { localStorage.setItem('lemai_theme', val) } catch { /* ignore */ }
+  try { document.cookie = `lemai_theme=${val}; path=/; max-age=31536000; SameSite=Lax` } catch { /* ignore */ }
+}
+
 function toggleTheme() {
-  theme.value = theme.value === 'dark' ? 'light' : 'dark'
-  localStorage.setItem('lemai_theme', theme.value)
+  setTheme(theme.value === 'dark' ? 'light' : 'dark')
+}
+
+function resetNerdKnobs() {
+  setThinking(thinkingLevel.value)
 }
 
 function setThinking(level) {
@@ -754,6 +777,14 @@ async function runQuizGeneration(promptText, turnAttachments, myReqId, preSpec =
       fetchTopicResearch: knobRag.value ? fetchTopicResearchForQuiz : null,
     })
     if (currentReqId !== myReqId) return
+    if (!built.questions || built.questions.length === 0) {
+      finishGeneration(
+        `I couldn't build a quiz for "${spec.topic}" right now (${built.subtitle}). Try uploading a text-based PDF/notes file or specifying a clear subject!`,
+        0,
+        0
+      )
+      return
+    }
     quizData.value = built
     quizAnswers.value = {}
     studioMode.value = 'quiz'
@@ -1440,8 +1471,8 @@ onUnmounted(() => {
         <div class="setting-row">
           <span>Appearance</span>
           <div class="think-pills">
-            <button type="button" class="think-pill" :class="{ active: theme === 'dark' }" @click="theme = 'dark'; localStorage.setItem('lemai_theme', 'dark')">Dark</button>
-            <button type="button" class="think-pill" :class="{ active: theme === 'light' }" @click="theme = 'light'; localStorage.setItem('lemai_theme', 'light')">Light</button>
+            <button type="button" class="think-pill" :class="{ active: theme === 'dark' }" @click="setTheme('dark')">Dark</button>
+            <button type="button" class="think-pill" :class="{ active: theme === 'light' }" @click="setTheme('light')">Light</button>
           </div>
         </div>
 
@@ -1454,29 +1485,6 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div class="pop-divider"></div>
-
-        <div class="knob-row">
-          <div class="knob-row-top"><span>Creativity (Temperature)</span><output>{{ Number(knobTemp).toFixed(2) }}</output></div>
-          <input v-model.number="knobTemp" type="range" min="0" max="1.4" step="0.05">
-        </div>
-        <div class="knob-row">
-          <div class="knob-row-top"><span>Top-k</span><output>{{ knobTopK === 0 ? 'Off' : knobTopK }}</output></div>
-          <input v-model.number="knobTopK" type="range" min="0" max="100" step="1">
-        </div>
-        <div class="knob-row">
-          <div class="knob-row-top"><span>Top-p</span><output>{{ Number(knobTopP).toFixed(2) }}</output></div>
-          <input v-model.number="knobTopP" type="range" min="0.5" max="1" step="0.01">
-        </div>
-        <div class="knob-row">
-          <div class="knob-row-top"><span>Repetition Penalty</span><output>{{ Number(knobRep).toFixed(2) }}</output></div>
-          <input v-model.number="knobRep" type="range" min="1" max="1.5" step="0.01">
-        </div>
-        <div class="knob-row">
-          <div class="knob-row-top"><span>Max Reply Length</span><output>{{ knobLen }} tok</output></div>
-          <input v-model.number="knobLen" type="range" min="30" max="360" step="10">
-        </div>
-
         <label class="knob-check">
           <input v-model="knobRag" type="checkbox">
           <span>Live Knowledge &amp; Weather Lookup</span>
@@ -1485,6 +1493,38 @@ onUnmounted(() => {
           <input v-model="knobPyTools" type="checkbox">
           <span>Auto Internal Python Tool (LemAI-Py)</span>
         </label>
+
+        <div class="pop-divider"></div>
+
+        <!-- Collapsible "Settings for Nerds" (Creativity, Top-k, Top-p, Repetition, Max Length) -->
+        <button type="button" class="nerd-toggle" :class="{ open: showNerdSettings }" @click="showNerdSettings = !showNerdSettings">
+          <span>Settings for Nerds</span>
+          <span class="nerd-chevron">{{ showNerdSettings ? '▾' : '▸' }}</span>
+        </button>
+
+        <div v-if="showNerdSettings" class="nerd-section">
+          <div class="knob-row">
+            <div class="knob-row-top"><span>Creativity (Temperature)</span><output>{{ Number(knobTemp).toFixed(2) }}</output></div>
+            <input v-model.number="knobTemp" type="range" min="0" max="1.4" step="0.05">
+          </div>
+          <div class="knob-row">
+            <div class="knob-row-top"><span>Top-k</span><output>{{ knobTopK === 0 ? 'Off' : knobTopK }}</output></div>
+            <input v-model.number="knobTopK" type="range" min="0" max="100" step="1">
+          </div>
+          <div class="knob-row">
+            <div class="knob-row-top"><span>Top-p</span><output>{{ Number(knobTopP).toFixed(2) }}</output></div>
+            <input v-model.number="knobTopP" type="range" min="0.5" max="1" step="0.01">
+          </div>
+          <div class="knob-row">
+            <div class="knob-row-top"><span>Repetition Penalty</span><output>{{ Number(knobRep).toFixed(2) }}</output></div>
+            <input v-model.number="knobRep" type="range" min="1" max="1.5" step="0.01">
+          </div>
+          <div class="knob-row">
+            <div class="knob-row-top"><span>Max Reply Length</span><output>{{ knobLen }} tok</output></div>
+            <input v-model.number="knobLen" type="range" min="30" max="360" step="10">
+          </div>
+          <button type="button" class="nerd-reset-btn" @click="resetNerdKnobs">Reset to Thinking Defaults</button>
+        </div>
 
         <div class="pop-divider"></div>
         <button v-if="savedChats.length" type="button" class="drawer-danger-btn" @click="clearAllSavedChats">
@@ -1719,7 +1759,7 @@ onUnmounted(() => {
                   type="button"
                   class="plus-btn"
                   :class="{ active: showPlusMenu }"
-                  title="Tools (Canvas, Writer, Python) & Knobs"
+                  title="Upload Files, Code, PDFs & Tools (Canvas, Quiz, Python)"
                   @click="showPlusMenu = !showPlusMenu; showModels = false; activeRailPanel = null"
                 >
                   <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
@@ -3760,6 +3800,59 @@ onUnmounted(() => {
 .quiz-explanation.ok {
   background: rgba(34, 197, 94, 0.1);
   border-color: rgba(34, 197, 94, 0.28);
+}
+
+.nerd-toggle {
+  width: 100% !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  padding: 8px 10px !important;
+  margin: 2px 0 !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 10px !important;
+  background: rgba(255, 255, 255, 0.03) !important;
+  color: var(--text) !important;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.nerd-toggle:hover,
+.nerd-toggle.open {
+  background: var(--bg-pill-hover) !important;
+  border-color: var(--border-strong) !important;
+}
+.nerd-chevron {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.nerd-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 8px 4px;
+  margin-top: 4px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border);
+}
+.nerd-reset-btn {
+  width: 100% !important;
+  padding: 6px 10px !important;
+  margin: 4px 0 2px !important;
+  border-radius: 8px !important;
+  border: 1px solid var(--border) !important;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.nerd-reset-btn:hover {
+  color: var(--text) !important;
+  background: var(--bg-pill-hover) !important;
 }
 
 .lemai-root.has-studio .studio-head {

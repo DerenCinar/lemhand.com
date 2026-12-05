@@ -1,6 +1,65 @@
-// Browser-side file, code, and PDF text extractor for LemAI '+' upload menu.
+// Browser-side file, code, and real PDF.js text extractor for LemAI '+' upload menu.
 // Works 100% locally in the browser with zero external uploads.
+import * as pdfjsLib from "pdfjs-dist";
+import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
+if (pdfjsLib?.GlobalWorkerOptions && pdfWorkerUrl) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+}
+
+function reconstructPageLines(items) {
+  const lines = [];
+  let currentLine = [];
+  let lastY = null;
+
+  for (const item of items || []) {
+    const str = typeof item?.str === "string" ? item.str : "";
+    if (!str && !item?.hasEOL) continue;
+    const y = Array.isArray(item?.transform) ? Math.round(item.transform[5]) : lastY;
+
+    if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
+      const joined = currentLine.join(" ").replace(/\s+/g, " ").trim();
+      if (joined) lines.push(joined);
+      currentLine = [];
+    }
+    if (str.trim()) currentLine.push(str.trim());
+    if (item?.hasEOL) {
+      const joined = currentLine.join(" ").replace(/\s+/g, " ").trim();
+      if (joined) lines.push(joined);
+      currentLine = [];
+    }
+    lastY = y;
+  }
+
+  const tail = currentLine.join(" ").replace(/\s+/g, " ").trim();
+  if (tail) lines.push(tail);
+  return lines.join("\n");
+}
+
+async function extractWithPdfJs(arrayBuffer) {
+  const data = new Uint8Array(arrayBuffer.slice(0));
+  const loadingTask = pdfjsLib.getDocument({
+    data,
+    useSystemFonts: true,
+    isEvalSupported: false,
+  });
+  const pdf = await loadingTask.promise;
+  const pageCount = Math.min(pdf.numPages || 0, 40);
+  const pages = [];
+
+  for (let p = 1; p <= pageCount; p++) {
+    const page = await pdf.getPage(p);
+    const tc = await page.getTextContent();
+    const pageText = reconstructPageLines(tc.items);
+    if (pageText) {
+      pages.push(pageCount > 1 ? `[Page ${p}]\n${pageText}` : pageText);
+    }
+  }
+  await pdf.destroy?.();
+  return { text: pages.join("\n\n").trim(), pageCount: pdf.numPages || pageCount };
+}
+
+// Lightweight fallback if PDF.js worker ever fails to boot in a restricted environment
 function decodePdfLiteral(s) {
   return s
     .replace(/\\n/g, "\n")
@@ -12,85 +71,56 @@ function decodePdfLiteral(s) {
 
 function extractTextFromPdfStream(str) {
   const out = [];
-  // Match BT ... ET text blocks
   const blocks = str.match(/BT[\s\S]*?ET/g) || [str];
   for (const blk of blocks) {
-    // Tj operator: (text) Tj
     const tjRe = /\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g;
     let m;
-    while ((m = tjRe.exec(blk)) !== null) {
-      out.push(decodePdfLiteral(m[1]));
-    }
-    // TJ array operator: [(text) -10 (more)] TJ
+    while ((m = tjRe.exec(blk)) !== null) out.push(decodePdfLiteral(m[1]));
     const arrRe = /\[([\s\S]*?)\]\s*TJ/g;
     while ((m = arrRe.exec(blk)) !== null) {
-      const inner = m[1];
       const parts = [];
       const litRe = /\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
       let lm;
-      while ((lm = litRe.exec(inner)) !== null) {
-        parts.push(decodePdfLiteral(lm[1]));
-      }
+      while ((lm = litRe.exec(m[1])) !== null) parts.push(decodePdfLiteral(lm[1]));
       if (parts.length) out.push(parts.join(""));
     }
   }
   return out.join(" ").replace(/\s+/g, " ").trim();
 }
 
-async function inflateBytes(bytes) {
-  if (typeof DecompressionStream === "undefined") return null;
-  for (const fmt of ["deflate", "deflate-raw"]) {
-    try {
-      const ds = new DecompressionStream(fmt);
-      const writer = ds.writable.getWriter();
-      writer.write(bytes);
-      writer.close();
-      const buf = await new Response(ds.readable).arrayBuffer();
-      return new TextDecoder("latin1").decode(buf);
-    } catch { /* try next format */ }
-  }
-  return null;
-}
-
 export async function extractPdfText(arrayBuffer) {
-  const raw = new TextDecoder("latin1").decode(arrayBuffer);
-  const chunks = [];
-
-  // 1. Check uncompressed streams & direct text operators
-  const direct = extractTextFromPdfStream(raw);
-  if (direct.length > 10) chunks.push(direct);
-
-  // 2. Decompress /FlateDecode streams via native Web Streams API
-  const bytes = new Uint8Array(arrayBuffer);
-  let pos = 0;
-  let inflatedCount = 0;
-  while (pos < raw.length && inflatedCount < 40) {
-    const sIdx = raw.indexOf("stream", pos);
-    if (sIdx < 0) break;
-    let dataStart = sIdx + 6;
-    if (raw[dataStart] === "\r" && raw[dataStart + 1] === "\n") dataStart += 2;
-    else if (raw[dataStart] === "\n" || raw[dataStart] === "\r") dataStart += 1;
-    const eIdx = raw.indexOf("endstream", dataStart);
-    if (eIdx < 0) break;
-    pos = eIdx + 9;
-
-    // Trim trailing newline before endstream
-    let dataEnd = eIdx;
-    while (dataEnd > dataStart && (bytes[dataEnd - 1] === 10 || bytes[dataEnd - 1] === 13)) dataEnd--;
-    if (dataEnd - dataStart > 8 && dataEnd - dataStart < 2_000_000) {
-      const slice = bytes.slice(dataStart, dataEnd);
-      const inflated = await inflateBytes(slice);
-      if (inflated) {
-        inflatedCount++;
-        const txt = extractTextFromPdfStream(inflated);
-        if (txt.length > 2) chunks.push(txt);
-      }
+  // 1. Primary: Real Mozilla PDF.js extraction (handles CIDFonts, ToUnicode CMaps, Unicode/German umlauts, Word/LaTeX/Google Docs PDFs)
+  try {
+    const res = await extractWithPdfJs(arrayBuffer);
+    if (res.text && res.text.length >= 4) {
+      return res.text;
     }
+  } catch {
+    // Try no-worker fallback inside PDF.js if worker failed to load
+    try {
+      const data = new Uint8Array(arrayBuffer.slice(0));
+      const pdf = await pdfjsLib.getDocument({ data, disableWorker: true, isEvalSupported: false }).promise;
+      const pages = [];
+      for (let p = 1; p <= Math.min(pdf.numPages || 0, 40); p++) {
+        const page = await pdf.getPage(p);
+        const tc = await page.getTextContent();
+        const pageText = reconstructPageLines(tc.items);
+        if (pageText) pages.push(pageText);
+      }
+      await pdf.destroy?.();
+      const combined = pages.join("\n\n").trim();
+      if (combined.length >= 4) return combined;
+    } catch { /* fall through to regex fallback */ }
   }
 
-  const combined = chunks.join("\n").replace(/\s{2,}/g, " ").trim();
-  if (combined.length > 0) return combined;
-  return "(Could not extract selectable text from this PDF — it may be a scanned image PDF.)";
+  // 2. Fallback: raw stream text operator scan
+  try {
+    const raw = new TextDecoder("latin1").decode(arrayBuffer);
+    const direct = extractTextFromPdfStream(raw);
+    if (direct.length > 10) return direct;
+  } catch { /* ignore */ }
+
+  return "(Could not extract selectable text from this PDF — it appears to be a scanned image PDF without embedded text.)";
 }
 
 export async function readUploadedFile(file, kind = "file") {
@@ -112,7 +142,7 @@ export async function readUploadedFile(file, kind = "file") {
     content = await file.text();
   }
 
-  const maxChars = 6000;
+  const maxChars = 24000;
   const truncated = content.length > maxChars;
   const cleanText = truncated ? content.slice(0, maxChars) + "\n...[truncated]" : content;
 
