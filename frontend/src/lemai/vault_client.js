@@ -83,8 +83,8 @@ export const INTERNAL_PY_MODEL = {
 export const INTERNAL_CANVAS_MODEL = {
   id: "lemai-canvas",
   name: "LemAI Canvas",
-  bytes: 15320000,
-  v: 3,
+  bytes: 43000000,
+  v: 4,
   shards: ["lemai-canvas.lmai"],
 };
 

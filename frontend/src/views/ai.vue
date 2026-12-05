@@ -203,11 +203,13 @@ const filteredSavedChats = computed(() => {
 })
 
 const placeholderText = computed(() => {
-  if (activeMode.value === 'canvas') return 'Describe a webpage to build in Canvas...'
-  if (activeMode.value === 'writer') return 'Describe what to write in Writer...'
-  if (activeMode.value === 'python') return 'Describe a Python tool or calculation...'
+  if (activeMode.value === 'canvas') return 'Ask LemAI Canvas'
+  if (activeMode.value === 'writer') return 'Ask LemAI Writer'
+  if (activeMode.value === 'python') return 'Ask LemAI Python'
   return 'Ask LemAI'
 })
+
+const isComposerMultiline = ref(false)
 
 function scrollToBottom() {
   nextTick(() => {
@@ -357,10 +359,8 @@ function activateToolMode(mode) {
     return
   }
   activeMode.value = mode
-  if (mode === 'canvas') {
-    studioMode.value = 'canvas'
-    isLanding.value = false
-  } else if (mode === 'writer') {
+  // Do NOT auto-open Canvas preview pane on selection — wait until the user submits a prompt!
+  if (mode === 'writer') {
     studioMode.value = 'writer'
     isLanding.value = false
   }
@@ -381,8 +381,25 @@ function clearMode() {
 function autoGrow() {
   const el = inputRef.value
   if (!el) return
-  el.style.height = 'auto'
-  el.style.height = Math.min(150, Math.max(34, el.scrollHeight)) + 'px'
+  const val = inputText.value || ''
+  if (!val.trim()) {
+    isComposerMultiline.value = false
+    el.style.height = '36px'
+    return
+  }
+  el.style.height = '36px'
+  const wraps = val.includes('\n') || el.scrollHeight > 44
+  if (wraps !== isComposerMultiline.value) {
+    isComposerMultiline.value = wraps
+    nextTick(() => {
+      const el2 = inputRef.value
+      if (!el2) return
+      el2.style.height = 'auto'
+      el2.style.height = Math.min(180, Math.max(36, el2.scrollHeight)) + 'px'
+    })
+  } else {
+    el.style.height = wraps ? Math.min(180, Math.max(48, el.scrollHeight)) + 'px' : '36px'
+  }
 }
 
 async function selectModel(m) {
@@ -528,7 +545,7 @@ async function runCanvasGeneration(promptText, myReqId) {
   const idx = messages.value.push({
     id: ++reqCounter,
     role: 'assistant',
-    text: `Preparing LemAI Canvas (${spec.layout} • ${spec.color})...`,
+    text: `Preparing LemAI Canvas (${spec.layout} • ${spec.style || 'modern'} • ${spec.color})...`,
     sourceModel: 'LemAI Canvas',
     meta: 'LemAI Canvas • HTML/CSS/JS',
     streaming: true,
@@ -539,7 +556,7 @@ async function runCanvasGeneration(promptText, myReqId) {
   activeSpecialistSlot = 'canvas'
   scrollToBottom()
 
-  if (knobRag.value && spec.layout === 'topic') {
+  if (knobRag.value && (spec.layout === 'topic' || spec.layout === 'bento')) {
     await enrichCanvasSpecWithFacts(spec, lookupOnlineFacts)
     activeCanvasSpec = spec
   }
@@ -554,7 +571,7 @@ async function runCanvasGeneration(promptText, myReqId) {
     prompt: spec.prompt,
     stopMarkers: ['<!-- END CANVAS -->', '</html>'],
     includeStopMarker: false,
-    params: { temperature: 0.22, topK: 20, topP: 0.9, repetitionPenalty: 1.02, maxTokens: 1650 },
+    params: { temperature: 0.22, topK: 20, topP: 0.9, repetitionPenalty: 1.02, maxTokens: 1240 },
   })
 }
 
@@ -673,19 +690,21 @@ async function sendMessage(overrideText = null) {
     if (cmd === 'canvas') {
       modeForTurn = 'canvas'
       activeMode.value = 'canvas'
-      studioMode.value = 'canvas'
+      if (rest) studioMode.value = 'canvas'
     } else if (cmd === 'write' || cmd === 'writer') {
       modeForTurn = 'writer'
       activeMode.value = 'writer'
-      studioMode.value = 'writer'
+      if (rest) studioMode.value = 'writer'
     } else if (cmd === 'python' || cmd === 'py') {
       modeForTurn = 'python'
       activeMode.value = 'python'
     }
     if (!rest) {
       inputText.value = ''
-      isLanding.value = false
-      nextTick(() => inputRef.value?.focus())
+      nextTick(() => {
+        autoGrow()
+        inputRef.value?.focus()
+      })
       return
     }
     rawText = rest
@@ -1537,8 +1556,8 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <!-- Pill Composer -->
-              <div class="composer-pill">
+              <!-- Pill Composer (switches to 2-row rounded card when multiline!) -->
+              <div class="composer-pill" :class="{ 'is-multiline': isComposerMultiline }">
                 <button
                   type="button"
                   class="plus-btn"
@@ -2548,6 +2567,7 @@ onUnmounted(() => {
 
 .composer-pill {
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 10px;
   padding: 9px 11px 9px 18px;
@@ -2555,7 +2575,27 @@ onUnmounted(() => {
   background: var(--bg-pill);
   border: 1px solid rgba(255, 255, 255, 0.06);
   box-shadow: 0 0 40px var(--accent-glow), 0 8px 28px rgba(0, 0, 0, 0.68);
-  transition: box-shadow 0.2s ease, border-color 0.2s ease;
+  transition: box-shadow 0.2s ease, border-color 0.2s ease, border-radius 0.18s ease;
+}
+
+.composer-pill.is-multiline {
+  flex-wrap: wrap;
+  align-items: center;
+  border-radius: 22px;
+  padding: 12px 12px 10px 14px;
+  row-gap: 8px;
+}
+
+.composer-pill.is-multiline .composer-input {
+  order: -1;
+  flex: 1 0 100%;
+  width: 100%;
+  padding: 2px 4px 4px !important;
+  max-height: 180px;
+}
+
+.composer-pill.is-multiline .model-trigger {
+  margin-left: auto !important;
 }
 
 .lemai-root[data-lemai-theme="light"] .composer-pill {
@@ -2621,6 +2661,9 @@ onUnmounted(() => {
   outline: none !important;
   box-shadow: none !important;
   resize: none;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   background: transparent !important;
   color: var(--text) !important;
   font-family: inherit;
@@ -2629,11 +2672,12 @@ onUnmounted(() => {
   line-height: 1.45;
   padding: 6px 4px !important;
   margin: 0 !important;
-  max-height: 150px;
+  max-height: 180px;
   min-height: 36px !important;
   height: 36px;
 }
-.composer-input::placeholder { color: #9c9b9f; }
+.composer-input::-webkit-scrollbar { display: none; }
+.composer-input::placeholder { color: #9c9b9f; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .model-trigger {
   display: inline-flex;
@@ -2643,7 +2687,9 @@ onUnmounted(() => {
   padding: 0 12px !important;
   margin: 0 !important;
   border-radius: 999px !important;
-  border: 1px solid transparent;
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
   background: transparent !important;
   color: rgba(255, 255, 255, 0.92);
   font-family: inherit;
@@ -2653,8 +2699,16 @@ onUnmounted(() => {
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease;
 }
-.model-trigger:hover, .model-trigger.active { background: var(--bg-pill-hover) !important; border-color: var(--border-strong); }
+.model-trigger:hover,
+.model-trigger.active {
+  background: var(--bg-pill-hover) !important;
+  color: var(--accent-bright) !important;
+  border: none !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
 .lemai-root[data-lemai-theme="light"] .model-trigger { color: #1b2e22; }
 
 .send-btn {
@@ -2863,9 +2917,12 @@ onUnmounted(() => {
   position: absolute;
   bottom: calc(100% + 8px);
   right: 46px;
-  width: 256px;
-  max-height: 270px;
+  width: 282px;
+  max-height: 440px;
   overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   padding: 6px;
   border-radius: 14px;
   background: var(--bg-popover);
@@ -2873,6 +2930,7 @@ onUnmounted(() => {
   box-shadow: var(--shadow);
   z-index: 42;
 }
+.model-popover::-webkit-scrollbar { display: none; }
 
 .model-opt {
   width: 100% !important;
@@ -3180,6 +3238,84 @@ onUnmounted(() => {
   border-top: 1px solid var(--border);
   font-size: 12px;
   color: var(--text-muted);
+}
+
+/* ---------- Custom Scrollbars (hidden on popovers/drawers/textarea; sleek 4px dark thumb on chat & library) ---------- */
+.upload-popover,
+.slash-popover,
+.rail-drawer,
+.drawer-list {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.upload-popover::-webkit-scrollbar,
+.slash-popover::-webkit-scrollbar,
+.rail-drawer::-webkit-scrollbar,
+.drawer-list::-webkit-scrollbar {
+  display: none;
+}
+
+.chat-stage,
+.rail-chat-list,
+.canvas-code-editor,
+.writer-editor,
+.py-code {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+}
+
+.lemai-root[data-lemai-theme="light"] .chat-stage,
+.lemai-root[data-lemai-theme="light"] .rail-chat-list,
+.lemai-root[data-lemai-theme="light"] .writer-editor {
+  scrollbar-color: rgba(15, 35, 24, 0.22) transparent;
+}
+
+.chat-stage::-webkit-scrollbar,
+.rail-chat-list::-webkit-scrollbar,
+.canvas-code-editor::-webkit-scrollbar,
+.writer-editor::-webkit-scrollbar,
+.py-code::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.chat-stage::-webkit-scrollbar-track,
+.rail-chat-list::-webkit-scrollbar-track,
+.canvas-code-editor::-webkit-scrollbar-track,
+.writer-editor::-webkit-scrollbar-track,
+.py-code::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.chat-stage::-webkit-scrollbar-thumb,
+.rail-chat-list::-webkit-scrollbar-thumb,
+.canvas-code-editor::-webkit-scrollbar-thumb,
+.writer-editor::-webkit-scrollbar-thumb,
+.py-code::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+}
+
+.chat-stage::-webkit-scrollbar-thumb:hover,
+.rail-chat-list::-webkit-scrollbar-thumb:hover,
+.canvas-code-editor::-webkit-scrollbar-thumb:hover,
+.writer-editor::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.34);
+}
+
+.chat-stage::-webkit-scrollbar-button,
+.rail-chat-list::-webkit-scrollbar-button,
+.canvas-code-editor::-webkit-scrollbar-button,
+.writer-editor::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.lemai-root[data-lemai-theme="light"] .chat-stage::-webkit-scrollbar-thumb,
+.lemai-root[data-lemai-theme="light"] .rail-chat-list::-webkit-scrollbar-thumb,
+.lemai-root[data-lemai-theme="light"] .writer-editor::-webkit-scrollbar-thumb {
+  background: rgba(15, 35, 24, 0.2);
 }
 
 .lemai-root.has-studio .studio-head {

@@ -141,7 +141,8 @@ self.onmessage = async (ev) => {
       }
 
       const sp = entry.instance;
-      const maxTokens = Math.max(32, Math.min(900, Number(params.maxTokens ?? 650)));
+      const maxCtx = Math.max(900, (sp.cfg?.block_size || 1024) - 4);
+      const maxTokens = Math.max(32, Math.min(maxCtx, Number(params.maxTokens ?? 900)));
       const temperature = Number(params.temperature ?? 0.35);
       const topK = Number(params.topK ?? 35);
       const topP = Number(params.topP ?? 0.92);
