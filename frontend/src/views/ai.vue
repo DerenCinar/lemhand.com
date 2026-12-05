@@ -2,7 +2,7 @@
 import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { RouterLink } from 'vue-router'
 import lemaiLogo from '../assets/lemai-logo.png'
-import { lookupOnlineFacts, tryFetchWeather, trySolveMath } from '../lemai/tools.js'
+import { fetchTopicResearchForQuiz, lookupOnlineFacts, tryFetchWeather, trySolveMath } from '../lemai/tools.js'
 import {
   extractPythonToolCode,
   runSandboxedPython,
@@ -12,6 +12,7 @@ import {
 import { readUploadedFile } from '../lemai/file_reader.js'
 import { findRelevantDocPassages, isSummaryRequest, summarizeAttachments } from '../lemai/doc_analyzer.js'
 import { buildWriterPrompt, detectWritingRequest, ensureWriterOnTopic, fetchWriterWebResearch } from '../lemai/writer_helper.js'
+import { detectQuizRequest, generateInteractiveQuiz } from '../lemai/quiz_helper.js'
 import {
   INTERNAL_CANVAS_MODEL,
   INTERNAL_PY_MODEL,
@@ -28,7 +29,8 @@ const THINKING_PRESETS = {
 }
 
 const SLASH_COMMANDS = [
-  { cmd: '/canvas', mode: 'canvas', label: 'Canvas', desc: 'Build live HTML, CSS & JS webpages', badge: 'HTML/JS' },
+  { cmd: '/canvas', mode: 'canvas', label: 'Canvas', desc: 'Build live HTML, CSS & JS webpages & games', badge: 'HTML/JS' },
+  { cmd: '/quiz', mode: 'quiz', label: 'Quiz', desc: 'Create interactive quizzes on any topic or study guide', badge: 'Study' },
   { cmd: '/python', mode: 'python', label: 'Python Tool', desc: 'Generate & run a custom Python tool (LemAI-Py)', badge: 'Pyodide' },
   { cmd: '/clear', mode: 'clear', label: 'New Chat', desc: 'Clear conversation and close studio pane', badge: 'Reset' },
 ]
@@ -88,6 +90,26 @@ const writerRubric = ref('Clear thesis statement\nAt least 3 supporting argument
 const showRubricDrawer = ref(true)
 const writerDoc = ref('')
 const writerCopied = ref(false)
+
+// Interactive Quiz Studio state
+const quizData = ref(null) // { title, subtitle, sourceLabel, difficulty, sources, questions: [...] }
+const quizAnswers = ref({}) // { [qIndex]: chosenChoiceIndex }
+const quizDifficulty = ref('Medium')
+const quizLastParams = ref(null) // { topic, count, attachments }
+
+const quizAnsweredCount = computed(() => Object.keys(quizAnswers.value).length)
+const quizCorrectCount = computed(() => {
+  if (!quizData.value?.questions?.length) return 0
+  return quizData.value.questions.reduce((acc, q, idx) => (quizAnswers.value[idx] === q.answerIndex ? acc + 1 : acc), 0)
+})
+const quizComplete = computed(() => {
+  const total = quizData.value?.questions?.length || 0
+  return total > 0 && quizAnsweredCount.value >= total
+})
+const quizPct = computed(() => {
+  const total = quizData.value?.questions?.length || 0
+  return total ? Math.round((quizCorrectCount.value / total) * 100) : 0
+})
 
 // Model & loading state
 const models = MODEL_CATALOG
@@ -204,6 +226,7 @@ const filteredSavedChats = computed(() => {
 
 const placeholderText = computed(() => {
   if (activeMode.value === 'canvas') return 'Ask LemAI Canvas'
+  if (activeMode.value === 'quiz') return 'Ask LemAI Quiz'
   if (activeMode.value === 'writer') return 'Ask LemAI Writer'
   if (activeMode.value === 'python') return 'Ask LemAI Python'
   return 'Ask LemAI'
@@ -692,6 +715,86 @@ async function runWriterGeneration(promptText, myReqId, autoSpec = null) {
   })
 }
 
+async function runQuizGeneration(promptText, turnAttachments, myReqId, preSpec = null) {
+  const spec = preSpec || detectQuizRequest(promptText, turnAttachments.length > 0) || {
+    topic: promptText || (turnAttachments.length ? 'Uploaded Study Guide' : 'General Knowledge'),
+    count: 6,
+    difficulty: quizDifficulty.value || 'Medium',
+    refersToFile: turnAttachments.length > 0,
+  }
+  quizDifficulty.value = spec.difficulty || 'Medium'
+  quizLastParams.value = {
+    topic: spec.topic,
+    count: spec.count,
+    attachments: turnAttachments.slice(),
+  }
+
+  const idx = messages.value.push({
+    id: ++reqCounter,
+    role: 'assistant',
+    text: turnAttachments.length
+      ? `Building your interactive quiz from ${turnAttachments.map((a) => a.name).join(', ')}...`
+      : `Researching "${spec.topic}" & building your interactive quiz...`,
+    sourceModel: activeModel.value.name,
+    meta: `${activeModel.value.name} • LemAI Quiz`,
+    ragInfo: null,
+    streaming: true,
+    studioLink: 'quiz',
+    copied: false,
+  }) - 1
+  activeMsgIdx = idx
+  scrollToBottom()
+
+  try {
+    const built = await generateInteractiveQuiz({
+      topic: spec.topic,
+      count: spec.count,
+      difficulty: quizDifficulty.value,
+      attachments: turnAttachments,
+      fetchTopicResearch: knobRag.value ? fetchTopicResearchForQuiz : null,
+    })
+    if (currentReqId !== myReqId) return
+    quizData.value = built
+    quizAnswers.value = {}
+    studioMode.value = 'quiz'
+
+    if (built.sources && built.sources.length && messages.value[idx]) {
+      messages.value[idx].ragInfo = {
+        source: `Web Research (${built.sources.length} sources)`,
+        topic: built.title,
+        summary: built.subtitle,
+        sources: built.sources,
+      }
+    }
+    const summary = `Created "${built.title}" (${built.questions.length} ${built.difficulty.toLowerCase()} questions) in the Quiz Studio on the right! Click answers to check your score and view explanations.`
+    finishGeneration(summary, 0, 0)
+  } catch (err) {
+    finishGeneration(`Could not build quiz: ${err?.message || err}`, 0, 0, true)
+  }
+}
+
+function selectQuizAnswer(qIdx, choiceIdx) {
+  if (qIdx in quizAnswers.value) return
+  quizAnswers.value = { ...quizAnswers.value, [qIdx]: choiceIdx }
+}
+
+function restartQuiz() {
+  quizAnswers.value = {}
+}
+
+async function regenerateQuiz() {
+  if (!quizLastParams.value) return
+  const built = await generateInteractiveQuiz({
+    topic: quizLastParams.value.topic,
+    count: quizLastParams.value.count,
+    difficulty: quizDifficulty.value,
+    attachments: quizLastParams.value.attachments || [],
+    fetchTopicResearch: knobRag.value ? fetchTopicResearchForQuiz : null,
+  })
+  quizData.value = built
+  quizAnswers.value = {}
+}
+
 async function sendMessage(overrideText = null) {
   if (generating.value) {
     worker?.postMessage({ type: 'stop' })
@@ -714,9 +817,9 @@ async function sendMessage(overrideText = null) {
     rawText = `Please analyze the attached ${turnAttachments.length === 1 ? turnAttachments[0].name : 'files'}.`
   }
 
-  // Parse inline slash commands: "/canvas ...", "/write ...", "/python ...", "/clear"
+  // Parse inline slash commands: "/canvas ...", "/quiz ...", "/write ...", "/python ...", "/clear"
   let modeForTurn = activeMode.value
-  const slashM = rawText.match(/^\/(canvas|write|writer|python|py|clear)(?:\s+([\s\S]*))?$/i)
+  const slashM = rawText.match(/^\/(canvas|quiz|write|writer|python|py|clear)(?:\s+([\s\S]*))?$/i)
   if (slashM) {
     const cmd = slashM[1].toLowerCase()
     const rest = (slashM[2] || '').trim()
@@ -729,6 +832,9 @@ async function sendMessage(overrideText = null) {
       modeForTurn = 'canvas'
       activeMode.value = 'canvas'
       if (rest) studioMode.value = 'canvas'
+    } else if (cmd === 'quiz') {
+      modeForTurn = 'quiz'
+      activeMode.value = 'quiz'
     } else if (cmd === 'write' || cmd === 'writer') {
       modeForTurn = 'writer'
       activeMode.value = 'writer'
@@ -737,7 +843,7 @@ async function sendMessage(overrideText = null) {
       modeForTurn = 'python'
       activeMode.value = 'python'
     }
-    if (!rest) {
+    if (!rest && !turnAttachments.length) {
       inputText.value = ''
       nextTick(() => {
         autoGrow()
@@ -745,11 +851,13 @@ async function sendMessage(overrideText = null) {
       })
       return
     }
-    rawText = rest
+    rawText = rest || (cmd === 'quiz' ? 'Create a quiz on my uploaded study guide' : '')
   }
 
-  // Main chat needs base model ready; Canvas/Writer/Python can launch immediately!
-  if (!modeForTurn && !modelReady.value) return
+  const autoQuizSpec = !modeForTurn ? detectQuizRequest(rawText, turnAttachments.length > 0) : null
+
+  // Main chat needs base model ready; Canvas/Quiz/Writer/Python can launch immediately!
+  if (!modeForTurn && !autoQuizSpec && !modelReady.value) return
 
   inputText.value = ''
   attachments.value = []
@@ -774,7 +882,14 @@ async function sendMessage(overrideText = null) {
   const myReqId = ++reqCounter
   currentReqId = myReqId
 
-  // Route 0: Uploaded File / Code / PDF Summary (works cleanly for PDFs, docs, code, CSV, JSON!)
+  // Route 0a: Interactive Quiz Tool (/quiz, '+' -> Quiz, or "Create a quiz on ...")
+  if (modeForTurn === 'quiz' || autoQuizSpec) {
+    generating.value = true
+    await runQuizGeneration(rawText, turnAttachments, myReqId, autoQuizSpec)
+    return
+  }
+
+  // Route 0b: Uploaded File / Code / PDF Summary (works cleanly for PDFs, docs, code, CSV, JSON!)
   if (turnAttachments.length && isSummaryRequest(rawText, true)) {
     const summaryText = summarizeAttachments(turnAttachments)
     messages.value.push({
@@ -1447,7 +1562,7 @@ onUnmounted(() => {
                   <div v-if="msg.role === 'assistant'" class="msg-meta">
                     <span>{{ msg.meta }}</span>
                     <button v-if="msg.studioLink" type="button" class="copy-btn" @click="studioMode = msg.studioLink">
-                      Open {{ msg.studioLink === 'canvas' ? 'Canvas' : 'Writer' }}
+                      Open {{ msg.studioLink === 'canvas' ? 'Canvas' : (msg.studioLink === 'quiz' ? 'Quiz' : 'Writer') }}
                     </button>
                     <button type="button" class="copy-btn" @click="copyMessage(msg)">
                       {{ msg.copied ? 'Copied!' : 'Copy' }}
@@ -1520,10 +1635,14 @@ onUnmounted(() => {
 
                 <div class="pop-divider"></div>
                 <div class="pop-section-title">Tools</div>
-                <div class="tool-quick-grid tool-two-col">
+                <div class="tool-quick-grid tool-three-col">
                   <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'canvas' }" @click="activateToolMode('canvas')">
                     <strong>Canvas</strong>
                     <small>Webpages</small>
+                  </button>
+                  <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'quiz' }" @click="activateToolMode('quiz')">
+                    <strong>Quiz</strong>
+                    <small>Study</small>
                   </button>
                   <button type="button" class="tool-quick-btn" :class="{ active: activeMode === 'python' }" @click="activateToolMode('python')">
                     <strong>Python</strong>
@@ -1609,9 +1728,9 @@ onUnmounted(() => {
                   </svg>
                 </button>
 
-                <!-- Active Mode Pill (Canvas / Writer / Python) -->
+                <!-- Active Mode Pill (Canvas / Quiz / Writer / Python) -->
                 <span v-if="activeMode" class="mode-pill" :class="'mode-' + activeMode">
-                  <span>{{ activeMode === 'canvas' ? 'Canvas' : (activeMode === 'writer' ? 'Writer' : 'Python') }}</span>
+                  <span>{{ activeMode === 'canvas' ? 'Canvas' : (activeMode === 'quiz' ? 'Quiz' : (activeMode === 'writer' ? 'Writer' : 'Python')) }}</span>
                   <button type="button" class="mode-pill-x" title="Exit tool mode" @click="clearMode">×</button>
                 </span>
 
@@ -1763,6 +1882,91 @@ onUnmounted(() => {
           <span v-if="rubricChecklist.length">
             Rubric: {{ rubricChecklist.filter((r) => r.met).length }} / {{ rubricChecklist.length }} matched
           </span>
+        </div>
+      </aside>
+
+      <!-- RIGHT SPLIT-SCREEN STUDIO PANE: LEMAI INTERACTIVE QUIZ -->
+      <aside v-if="studioMode === 'quiz' && quizData" class="studio-pane">
+        <div class="studio-head">
+          <div class="studio-title-row">
+            <span class="studio-badge quiz">LemAI Quiz</span>
+            <strong class="studio-doc-title">{{ quizData.title }}</strong>
+          </div>
+          <div class="studio-actions quiz-head-actions">
+            <select v-model="quizDifficulty" class="studio-select quiz-diff-select" title="Difficulty" @change="regenerateQuiz">
+              <option>Easy</option>
+              <option>Medium</option>
+              <option>Hard</option>
+            </select>
+            <button type="button" class="studio-btn" @click="regenerateQuiz">New Quiz</button>
+            <button type="button" class="studio-btn close" title="Close Quiz" @click="studioMode = null">×</button>
+          </div>
+        </div>
+
+        <div class="quiz-progress-bar">
+          <div class="quiz-progress-meta">
+            <span>{{ quizData.subtitle }}</span>
+            <strong>Score: {{ quizCorrectCount }} / {{ quizData.questions.length }}</strong>
+          </div>
+          <div class="quiz-track">
+            <div
+              class="quiz-fill"
+              :style="{ width: Math.round((quizAnsweredCount / Math.max(1, quizData.questions.length)) * 100) + '%' }"
+            ></div>
+          </div>
+        </div>
+
+        <div class="studio-body quiz-scroll">
+          <div v-if="quizComplete" class="quiz-summary-card">
+            <div class="quiz-summary-score">{{ quizPct }}%</div>
+            <div class="quiz-summary-info">
+              <strong>
+                {{ quizPct >= 85 ? 'Awesome work!' : (quizPct >= 60 ? 'Solid progress!' : 'Keep practicing!') }}
+              </strong>
+              <span>You got {{ quizCorrectCount }} out of {{ quizData.questions.length }} correct.</span>
+            </div>
+            <div class="quiz-summary-btns">
+              <button type="button" class="studio-btn" @click="restartQuiz">Retry</button>
+              <button type="button" class="studio-btn active" @click="regenerateQuiz">New Questions</button>
+            </div>
+          </div>
+
+          <article v-for="(q, qi) in quizData.questions" :key="qi" class="quiz-card">
+            <div class="quiz-q-head">
+              <span class="quiz-q-num">Q{{ qi + 1 }}</span>
+              <span v-if="q.tag" class="quiz-q-tag">{{ q.tag }}</span>
+            </div>
+            <p class="quiz-q-text">{{ q.question }}</p>
+            <div class="quiz-choices">
+              <button
+                v-for="(choice, ci) in q.choices"
+                :key="ci"
+                type="button"
+                class="quiz-choice"
+                :class="{
+                  answered: qi in quizAnswers,
+                  correct: qi in quizAnswers && ci === q.answerIndex,
+                  wrong: qi in quizAnswers && quizAnswers[qi] === ci && ci !== q.answerIndex,
+                }"
+                :disabled="qi in quizAnswers"
+                @click="selectQuizAnswer(qi, ci)"
+              >
+                <span class="quiz-letter">{{ ['A', 'B', 'C', 'D'][ci] }}</span>
+                <span class="quiz-choice-text">{{ choice }}</span>
+                <span v-if="qi in quizAnswers && ci === q.answerIndex" class="quiz-mark">✓</span>
+                <span v-else-if="qi in quizAnswers && quizAnswers[qi] === ci && ci !== q.answerIndex" class="quiz-mark">✗</span>
+              </button>
+            </div>
+            <div v-if="qi in quizAnswers" class="quiz-explanation" :class="{ ok: quizAnswers[qi] === q.answerIndex }">
+              <strong>{{ quizAnswers[qi] === q.answerIndex ? 'Correct!' : 'Explanation:' }}</strong>
+              {{ q.explanation }}
+            </div>
+          </article>
+        </div>
+
+        <div class="studio-foot">
+          <span>{{ quizData.sourceLabel }}</span>
+          <span>{{ quizAnsweredCount }} / {{ quizData.questions.length }} answered</span>
         </div>
       </aside>
       </div>
@@ -2678,6 +2882,7 @@ onUnmounted(() => {
 }
 
 .mode-pill.mode-canvas { background: rgba(56, 189, 248, 0.16); color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); }
+.mode-pill.mode-quiz { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border-color: rgba(245, 158, 11, 0.42); }
 .mode-pill.mode-writer { background: rgba(192, 132, 252, 0.16); color: #c084fc; border-color: rgba(192, 132, 252, 0.4); }
 
 .mode-pill-x {
@@ -3354,6 +3559,207 @@ onUnmounted(() => {
 .lemai-root[data-lemai-theme="light"] .rail-chat-list::-webkit-scrollbar-thumb,
 .lemai-root[data-lemai-theme="light"] .writer-editor::-webkit-scrollbar-thumb {
   background: rgba(15, 35, 24, 0.2);
+}
+
+/* ---------- Interactive Quiz Studio ---------- */
+.tool-three-col {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+}
+.studio-badge.quiz {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.42);
+}
+.quiz-head-actions {
+  flex-wrap: nowrap !important;
+  flex-shrink: 0;
+}
+.quiz-diff-select {
+  width: auto !important;
+  min-width: 0 !important;
+  max-width: 96px !important;
+  padding: 4px 24px 4px 9px !important;
+  margin: 0 !important;
+  height: 29px !important;
+}
+.quiz-progress-bar {
+  padding: 10px 16px 12px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  flex-shrink: 0;
+}
+.quiz-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 7px;
+}
+.quiz-progress-meta strong {
+  color: #fbbf24;
+  font-weight: 700;
+}
+.quiz-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.quiz-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #f59e0b, #22c55e);
+  transition: width 0.25s ease;
+}
+.quiz-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+}
+.quiz-scroll::-webkit-scrollbar { width: 5px; height: 5px; }
+.quiz-scroll::-webkit-scrollbar-track { background: transparent; }
+.quiz-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); border-radius: 999px; }
+.quiz-scroll::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+
+.quiz-summary-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: rgba(34, 197, 94, 0.12);
+  border: 1px solid rgba(34, 197, 94, 0.36);
+}
+.quiz-summary-score {
+  font-size: 24px;
+  font-weight: 800;
+  color: var(--accent-bright);
+  min-width: 58px;
+}
+.quiz-summary-info {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+.quiz-summary-info span { color: var(--text-muted); font-size: 12px; }
+.quiz-summary-btns { display: flex; gap: 6px; flex-shrink: 0; }
+
+.quiz-card {
+  padding: 15px 16px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lemai-root[data-lemai-theme="light"] .quiz-card {
+  background: #ffffff;
+}
+.quiz-q-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.quiz-q-num {
+  font-size: 11px;
+  font-weight: 800;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
+.quiz-q-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.quiz-q-text {
+  margin: 0 !important;
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--text);
+}
+.quiz-choices {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 7px;
+}
+.quiz-choice {
+  width: 100% !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 10px;
+  padding: 9px 12px !important;
+  margin: 0 !important;
+  border-radius: 11px !important;
+  border: 1px solid var(--border) !important;
+  background: rgba(255, 255, 255, 0.025) !important;
+  color: var(--text) !important;
+  font-family: inherit;
+  font-size: 13.5px;
+  text-align: left !important;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.quiz-choice:hover:not(:disabled) {
+  background: var(--bg-pill-hover) !important;
+  border-color: rgba(245, 158, 11, 0.5) !important;
+}
+.quiz-choice:disabled {
+  opacity: 0.62 !important;
+  cursor: default;
+}
+.quiz-choice.correct {
+  opacity: 1 !important;
+  background: rgba(34, 197, 94, 0.18) !important;
+  border-color: rgba(34, 197, 94, 0.62) !important;
+  color: #dcfce7 !important;
+}
+.quiz-choice.wrong {
+  opacity: 1 !important;
+  background: rgba(239, 68, 68, 0.18) !important;
+  border-color: rgba(239, 68, 68, 0.62) !important;
+  color: #fee2e2 !important;
+}
+.lemai-root[data-lemai-theme="light"] .quiz-choice.correct { color: #14532d !important; }
+.lemai-root[data-lemai-theme="light"] .quiz-choice.wrong { color: #7f1d1d !important; }
+.quiz-letter {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.08);
+  display: grid;
+  place-items: center;
+  font-size: 11.5px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+.quiz-choice-text { flex: 1; line-height: 1.35; }
+.quiz-mark { font-weight: 800; font-size: 14px; flex-shrink: 0; }
+.quiz-explanation {
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  color: var(--text);
+}
+.quiz-explanation.ok {
+  background: rgba(34, 197, 94, 0.1);
+  border-color: rgba(34, 197, 94, 0.28);
 }
 
 .lemai-root.has-studio .studio-head {

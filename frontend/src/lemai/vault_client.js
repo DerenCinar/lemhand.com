@@ -17,7 +17,7 @@ export const MODEL_CATALOG = [
     legacy: false,
     sizeLabel: "16 MB",
     bytes: 16005000,
-    v: 2,
+    v: 3,
     shards: ["lemai-1-5-mini.lmai"],
   },
   {
@@ -28,6 +28,7 @@ export const MODEL_CATALOG = [
     legacy: false,
     sizeLabel: "42 MB",
     bytes: 42170000,
+    v: 2,
     shards: ["lemai-1-5-core.lmai"],
   },
   {
@@ -38,6 +39,7 @@ export const MODEL_CATALOG = [
     legacy: false,
     sizeLabel: "106 MB",
     bytes: 106170000,
+    v: 2,
     shards: ["lemai-1-5-pro.lmai.0", "lemai-1-5-pro.lmai.1", "lemai-1-5-pro.lmai.2"],
   },
   {
