@@ -378,6 +378,22 @@ function clearMode() {
   nextTick(() => inputRef.value?.focus())
 }
 
+let singleLinePillWidth = 0
+let _measureCtx = null
+
+function measureSingleLinePx(text, el) {
+  try {
+    if (!_measureCtx) {
+      _measureCtx = document.createElement('canvas').getContext('2d')
+    }
+    const cs = getComputedStyle(el)
+    _measureCtx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`
+    return _measureCtx.measureText(text).width
+  } catch {
+    return text.length * 9
+  }
+}
+
 function autoGrow() {
   const el = inputRef.value
   if (!el) return
@@ -387,18 +403,40 @@ function autoGrow() {
     el.style.height = '36px'
     return
   }
-  el.style.height = '36px'
-  const wraps = val.includes('\n') || el.scrollHeight > 44
-  if (wraps !== isComposerMultiline.value) {
-    isComposerMultiline.value = wraps
-    nextTick(() => {
-      const el2 = inputRef.value
-      if (!el2) return
-      el2.style.height = 'auto'
-      el2.style.height = Math.min(180, Math.max(36, el2.scrollHeight)) + 'px'
-    })
+
+  if (!isComposerMultiline.value) {
+    // Remember the narrow 1-row pill inner width before expanding so card mode never ping-pongs back
+    const pillInnerW = Math.max(80, el.clientWidth - 12)
+    singleLinePillWidth = pillInnerW
+    el.style.height = '36px'
+    const wraps = val.includes('\n') || el.scrollHeight > 44 || measureSingleLinePx(val, el) > pillInnerW
+    if (wraps) {
+      isComposerMultiline.value = true
+      nextTick(() => {
+        const el2 = inputRef.value
+        if (!el2) return
+        el2.style.height = 'auto'
+        el2.style.height = Math.min(180, Math.max(36, el2.scrollHeight)) + 'px'
+      })
+    } else {
+      el.style.height = '36px'
+    }
   } else {
-    el.style.height = wraps ? Math.min(180, Math.max(48, el.scrollHeight)) + 'px' : '36px'
+    // Stay in 2-row card mode until text comfortably fits back inside the narrow 1-row pill (28px hysteresis)
+    const canCollapse =
+      !val.includes('\n') &&
+      singleLinePillWidth > 0 &&
+      measureSingleLinePx(val, el) < singleLinePillWidth - 28
+    if (canCollapse) {
+      isComposerMultiline.value = false
+      nextTick(() => {
+        const el2 = inputRef.value
+        if (el2) el2.style.height = '36px'
+      })
+    } else {
+      el.style.height = 'auto'
+      el.style.height = Math.min(180, Math.max(36, el.scrollHeight)) + 'px'
+    }
   }
 }
 
