@@ -2,7 +2,7 @@
 import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { RouterLink } from 'vue-router'
 import lemaiLogo from '../assets/lemai-logo.png'
-import { fetchTopicResearchForQuiz, lookupOnlineFacts, tryFetchWeather, trySolveMath } from '../lemai/tools.js'
+import { fetchTopicResearchForQuiz, lookupOnlineFacts, tryFetchWeather, trySolveExactReasoning, trySolveMath } from '../lemai/tools.js'
 import {
   extractPythonToolCode,
   runSandboxedPython,
@@ -952,9 +952,9 @@ async function sendMessage(overrideText = null) {
     return
   }
 
-  // Route 3: Exact Calculator / Unit Converter (when not explicitly forcing /python)
+  // Route 3: Exact Calculator / Unit Converter / HFE Deterministic Reasoner (when not explicitly forcing /python)
   if (modeForTurn !== 'python') {
-    const mathRes = trySolveMath(rawText)
+    const mathRes = trySolveMath(rawText) || trySolveExactReasoning(rawText)
     if (mathRes) {
       messages.value.push({
         id: ++reqCounter,

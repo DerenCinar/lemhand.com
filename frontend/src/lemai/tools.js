@@ -276,6 +276,165 @@ export function trySolveMath(question) {
   return null;
 }
 
+// ---------------------------------------------------------------- 1b. Exact Deterministic Reasoning (HFE Reliability Floor)
+// Handles exact character/string operations, decimal comparisons, calendar/clock math, sorting,
+// and structured extraction where BPE subword tokenization normally blinds LLMs.
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const YEAR_MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+export function trySolveExactReasoning(question) {
+  const q = String(question || "").trim();
+  const low = q.toLowerCase();
+
+  // 1. Exact Character / Letter Counting: "How many 'r's in strawberry?" / "Count occurrences of 'n' in cinnamon"
+  const countM =
+    q.match(/how\s+many\s+(?:times\s+does\s+the\s+letter\s+)?['"`]?([a-z])['"`]?(?:'?s|\s+letters?)?\s+(?:appear\s+in|are\s+(?:there\s+)?in)\s+(?:the\s+word\s+)?['"`]?([a-z]+)['"`]?/i) ||
+    q.match(/count\s+(?:the\s+)?(?:occurrences\s+of\s+)?(?:the\s+letter\s+)?['"`]?([a-z])['"`]?\s+in\s+(?:the\s+word\s+)?['"`]?([a-z]+)['"`]?/i) ||
+    q.match(/in\s+(?:the\s+word\s+)?['"`]?([a-z]+)['"`]?,?\s+how\s+many\s+['"`]?([a-z])['"`]?(?:'?s|\s+letters?)?\s+are\s+there/i);
+  if (countM) {
+    const isFlipped = /^in\s+/i.test(countM[0]);
+    const ch = (isFlipped ? countM[2] : countM[1]).toLowerCase();
+    const word = isFlipped ? countM[1] : countM[2];
+    if (word.length >= 2) {
+      const chars = [...word];
+      const cnt = chars.filter((c) => c.toLowerCase() === ch).length;
+      const marked = chars.map((c) => (c.toLowerCase() === ch ? `[${c}]` : c)).join("-");
+      const ans = `Spelling "${word}" letter by letter (${marked}), the letter '${ch}' appears **${cnt}** ${cnt === 1 ? "time" : "times"}.`;
+      return { tool: "Exact Reasoner", badge: `'${ch}' in "${word}" = ${cnt}`, answer: ans, summary: ans };
+    }
+  }
+
+  // 2. Exact Letter Position / Indexing: "What is the 4th letter of telescope?"
+  const idxM =
+    q.match(/(?:what\s+is\s+the|give\s+the)\s+(\d+)(?:st|nd|rd|th)\s+(?:letter|character)\s+(?:of|in)\s+(?:the\s+word\s+)?['"`]?([a-z]+)['"`]?/i) ||
+    q.match(/which\s+(?:letter|character)\s+is\s+at\s+position\s+(\d+)\s+in\s+(?:the\s+word\s+)?['"`]?([a-z]+)['"`]?/i) ||
+    q.match(/in\s+(?:the\s+word\s+)?['"`]?([a-z]+)['"`]?,?\s+what\s+(?:letter|character)\s+comes\s+(\d+)(?:st|nd|rd|th)/i);
+  if (idxM) {
+    const flipped = /^in\s+/i.test(idxM[0]);
+    const pos = Number(flipped ? idxM[2] : idxM[1]);
+    const word = flipped ? idxM[1] : idxM[2];
+    if (pos >= 1 && pos <= word.length) {
+      const ch = word[pos - 1];
+      const numbered = [...word].map((c, i) => `${i + 1}=${c}`).join(", ");
+      const ans = `Counting letters in "${word}" (${numbered}), position ${pos} is **'${ch}'**.`;
+      return { tool: "Exact Reasoner", badge: `"${word}"[${pos}] = '${ch}'`, answer: ans, summary: ans };
+    }
+  }
+
+  // 3. Exact String Reversal: "Spell avocado backwards" / "Reverse the string avocado"
+  const revM =
+    q.match(/(?:spell|write)\s+(?:the\s+(?:word|letters\s+of)\s+)?['"`]?([a-z0-9]+)['"`]?\s+(?:backwards|in\s+reverse(?:\s+order)?)/i) ||
+    q.match(/(?:what\s+is\s+['"`]?([a-z0-9]+)['"`]?\s+reversed|reverse\s+(?:the\s+(?:word|string)\s+)?['"`]?([a-z0-9]+)['"`]?)/i);
+  if (revM) {
+    const word = (revM[1] || revM[2] || "").trim();
+    if (word.length >= 2 && !/^(the|this|that|string|word)$/i.test(word)) {
+      const rev = [...word].reverse().join("");
+      const ans = `Reversing "${word}" letter by letter gives **${rev}**.`;
+      return { tool: "Exact Reasoner", badge: `reverse("${word}") = ${rev}`, answer: ans, summary: ans };
+    }
+  }
+
+  // 4. Exact Word Count: 'How many words are in this sentence: "..."'
+  const wcM = q.match(/(?:how\s+many\s+words|word\s+count|count\s+(?:the\s+)?(?:exact\s+number\s+of\s+)?words)[^"']*["']([^"']{4,400})["']/i);
+  if (wcM) {
+    const words = wcM[1].trim().split(/\s+/).filter(Boolean);
+    const ans = `There are **${words.length}** words in that sentence.`;
+    return { tool: "Exact Reasoner", badge: `Word count = ${words.length}`, answer: ans, summary: ans };
+  }
+
+  // 5. Exact Decimal / Number Comparison: "Which number is larger: 14.9 or 14.17?" / "Is 9.11 greater than 9.9?"
+  const cmpM = q.match(/\b(?:which(?:\s+number|\s+one)?\s+(?:is|has\s+the)\s+(?:larger|bigger|greater|higher|smaller|less)|between\s+(-?\d+(?:\.\d+)?)\s+and\s+(-?\d+(?:\.\d+)?)|compare\s+(-?\d+(?:\.\d+)?)\s+and\s+(-?\d+(?:\.\d+)?)|is\s+(-?\d+(?:\.\d+)?)\s+(?:larger|bigger|greater|smaller|less)\s+than\s+(-?\d+(?:\.\d+)?))\b/i);
+  if (cmpM) {
+    const nums = q.match(/-?\d+(?:\.\d+)?/g);
+    if (nums && nums.length === 2) {
+      const [aStr, bStr] = nums;
+      const a = Number(aStr), b = Number(bStr);
+      const askSmaller = /\b(smaller|less|lower)\b/i.test(low);
+      if (/^is\s+/i.test(low)) {
+        const res = askSmaller ? a < b : a > b;
+        const ans = `${res ? "Yes" : "No"} — **${a > b ? aStr : bStr}** is larger than **${a > b ? bStr : aStr}**.`;
+        return { tool: "Exact Reasoner", badge: `${aStr} vs ${bStr}`, answer: ans, summary: ans };
+      }
+      const winner = a === b ? "They are equal" : (askSmaller ? (a < b ? aStr : bStr) : (a > b ? aStr : bStr));
+      const ans = a === b
+        ? `**${aStr}** and **${bStr}** are equal.`
+        : `**${winner}** is ${askSmaller ? "smaller" : "larger"} (${aStr} = ${a.toFixed(Math.max(2, (aStr.split(".")[1] || "").length))} vs ${bStr} = ${b.toFixed(Math.max(2, (bStr.split(".")[1] || "").length))}).`;
+      return { tool: "Exact Reasoner", badge: `${winner} is ${askSmaller ? "smaller" : "larger"}`, answer: ans, summary: ans };
+    }
+  }
+
+  // 6. Exact Day-of-Week Calendar Math: "If today is Tuesday, what day is 5 days from now?"
+  const dayRe = /\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i;
+  const dayM = q.match(dayRe);
+  const deltaM = q.match(/\b(\d+)\s+days?\s+(?:from\s+now|later|after|ahead|forward|ago|before|back)\b|\bin\s+(\d+)\s+days?\b/i);
+  if (dayM && deltaM) {
+    const startIdx = WEEKDAYS.findIndex((d) => d.toLowerCase() === dayM[1].toLowerCase());
+    const delta = Number(deltaM[1] || deltaM[2]);
+    const isBack = /\b(ago|before|back)\b/i.test(deltaM[0]);
+    const endIdx = ((startIdx + (isBack ? -delta : delta)) % 7 + 7) % 7;
+    const endDay = WEEKDAYS[endIdx];
+    const ans = `Counting ${delta} days ${isBack ? "back" : "forward"} from ${WEEKDAYS[startIdx]} lands on **${endDay}**.`;
+    return { tool: "Exact Reasoner", badge: `${WEEKDAYS[startIdx]} ${isBack ? "-" : "+"} ${delta}d = ${endDay}`, answer: ans, summary: ans };
+  }
+
+  // 7. Exact Month Offset Math: "What month comes 2 months before April?"
+  const monRe = new RegExp(`\\b(${YEAR_MONTHS.join("|")})\\b`, "i");
+  const monM = q.match(monRe);
+  const monDeltaM = q.match(/\b(\d+)\s+months?\s+(before|after|from)\b/i);
+  if (monM && monDeltaM) {
+    const startIdx = YEAR_MONTHS.findIndex((m) => m.toLowerCase() === monM[1].toLowerCase());
+    const delta = Number(monDeltaM[1]);
+    const isBack = monDeltaM[2].toLowerCase() === "before";
+    const endMon = YEAR_MONTHS[((startIdx + (isBack ? -delta : delta)) % 12 + 12) % 12];
+    const ans = `${delta} months ${isBack ? "before" : "after"} ${YEAR_MONTHS[startIdx]} is **${endMon}**.`;
+    return { tool: "Exact Reasoner", badge: `${YEAR_MONTHS[startIdx]} ${isBack ? "-" : "+"} ${delta}m = ${endMon}`, answer: ans, summary: ans };
+  }
+
+  // 8. Exact Clock Arithmetic: "starts at 3:40 PM and lasts 45 minutes" / "Add 45 minutes to 3:40 PM"
+  const timeM = q.match(/\b(\d{1,2}):(\d{2})\s*(am|pm)?\b/i);
+  const durM = q.match(/\b(?:lasts?|runs?\s+for|add|for|plus|after|a)\s+(\d{1,3})[-\s]*(?:min|minute|minutes)\b/i);
+  if (timeM && durM) {
+    let h = Number(timeM[1]), m = Number(timeM[2]);
+    const ampm = (timeM[3] || "").toUpperCase();
+    const dur = Number(durM[1]);
+    if (ampm === "PM" && h < 12) h += 12;
+    if (ampm === "AM" && h === 12) h = 0;
+    const totalMin = (h * 60 + m + dur) % (24 * 60);
+    const eh24 = Math.floor(totalMin / 60), em = totalMin % 60;
+    let formatted;
+    if (ampm) {
+      const suf = eh24 >= 12 ? "PM" : "AM";
+      const eh12 = eh24 % 12 || 12;
+      formatted = `${eh12}:${String(em).padStart(2, "0")} ${suf}`;
+    } else {
+      formatted = `${String(eh24).padStart(2, "0")}:${String(em).padStart(2, "0")}`;
+    }
+    const ans = `Adding ${dur} minutes to ${timeM[0].trim()} gives **${formatted}**.`;
+    return { tool: "Exact Reasoner", badge: `${timeM[0].trim()} + ${dur}m = ${formatted}`, answer: ans, summary: ans };
+  }
+
+  // 9. Exact Email Extraction: "Extract ONLY the email address from ..."
+  if (/\b(extract|find|pull\s+out|what)\b.{0,28}\bemail\b/i.test(low)) {
+    const em = q.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+    if (em) {
+      return { tool: "Exact Reasoner", badge: em[0], answer: em[0], summary: em[0] };
+    }
+  }
+
+  // 10. Exact Number Sorting: "Sort these numbers from smallest to largest: 42, 7, 19, 3"
+  if (/\bsort\b.{0,30}\bnumbers?\b/i.test(low)) {
+    const nums = q.match(/-?\d+(?:\.\d+)?/g);
+    if (nums && nums.length >= 3) {
+      const desc = /\b(largest\s+to\s+smallest|descending|highest\s+to\s+lowest|biggest\s+to\s+smallest)\b/i.test(low);
+      const sorted = nums.map(Number).sort((a, b) => (desc ? b - a : a - b));
+      const ans = `Sorted in ${desc ? "descending" : "ascending"} order: **${sorted.join(", ")}**.`;
+      return { tool: "Exact Reasoner", badge: sorted.join(", "), answer: ans, summary: ans };
+    }
+  }
+
+  return null;
+}
+
 // ---------------------------------------------------------------- 2. Live Open-Meteo Weather
 const WMO_CODES = {
   0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
