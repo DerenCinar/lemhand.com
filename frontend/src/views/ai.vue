@@ -124,9 +124,9 @@ const quizPct = computed(() => {
   return total ? Math.round((quizCorrectCount.value / total) * 100) : 0
 })
 
-// Model & loading state
+// Model & loading state (keep 1.5 Mini as fast default on first load; 2.0 Pro available at top of selector!)
 const models = MODEL_CATALOG
-const activeModel = ref(models[0])
+const activeModel = ref(models.find((m) => m.id === 'lemai-1-5-mini') || models[0])
 const modelReady = ref(false)
 const loadVisible = ref(true)
 const loadText = ref('Preparing LemAI...')

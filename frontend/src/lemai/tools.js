@@ -13,7 +13,31 @@ const STOPWORDS = new Set([
   "she","him","her","his","hers","them","tell","give","know","explain","mean","please",
   "some","any","good","best","make","makes","made","recommend","like","there","here",
   "just","really","more","else","also","too","very","much","many","other",
+  // German stopwords
+  "der","die","das","ein","eine","einen","einem","einer","und","oder","aber","ist","sind",
+  "war","waren","wird","werden","wurde","wurden","kann","kannst","was","wer","wie","wo","wann",
+  "warum","wieso","welche","welcher","welches","mit","von","für","auf","aus","bei","nach","über",
+  "unter","ich","du","er","sie","es","wir","ihr","mir","mich","dir","dich","bitte","erkläre",
+  // Spanish stopwords
+  "el","la","los","las","un","una","unos","unas","y","o","pero","es","son","era","fue","fueron",
+  "ser","estar","está","están","qué","que","quién","quien","cómo","como","dónde","donde","cuándo",
+  "cuando","cuál","cual","por","para","con","sin","sobre","entre","de","del","en","al","me","te",
+  "se","nos","mi","tu","su","por favor","explica","dime","cuéntame",
 ]);
+
+export function detectQueryLanguage(text) {
+  const s = String(text || "");
+  const low = s.toLowerCase();
+  // Spanish strong markers
+  if (/[¿¡ñ]/i.test(s) || /\b(qué|cuándo|dónde|quién|cómo|cuál|cuáles|explica|cuéntame|dime|salió|lanzó|español|españa|méxico|capital\s+de)\b/i.test(low)) {
+    return "es";
+  }
+  // German strong markers
+  if (/[äöüß]/i.test(s) || /\b(wann\s+wurde|was\s+ist|was\s+sind|wer\s+ist|wer\s+war|wo\s+ist|wo\s+liegt|wie\s+hoch|wie\s+viele|warum|erkläre|erzähl|hauptstadt|erschien|veröffentlicht|deutsch|deutschland|österreich|schweiz)\b/i.test(low)) {
+    return "de";
+  }
+  return "en";
+}
 
 const SKIP_EXACT = new Set([
   "hi", "hey", "hello", "yo", "sup", "thanks", "thank you", "ok", "okay", "cool",
@@ -24,18 +48,23 @@ const SKIP_EXACT = new Set([
   "what can you help with", "how can you help", "how can you help me",
   "can you help me", "help me", "what do you do", "whats up", "how is it going",
   "tell me a joke", "tell me a story", "im bored", "i am bored",
+  // German & Spanish greetings/identity
+  "hallo", "hi", "servus", "moin", "guten tag", "guten morgen", "gute nacht", "danke", "tschüss",
+  "wie geht es dir", "wie gehts", "wer bist du", "was kannst du", "was kannst du tun",
+  "hola", "buenos días", "buenas tardes", "buenas noches", "gracias", "adiós",
+  "cómo estás", "como estas", "quién eres", "quien eres", "qué puedes hacer", "que puedes hacer",
 ]);
 
-const ASSISTANT_META_RE = /^(?:what\s+can\s+you|what\s+do\s+you|how\s+can\s+you|can\s+you\s+(?:help|talk|chat|do|create|make|write|generate|tell\s+me\s+a\s+(?:story|joke))|help\s+me\s+|create\s+a\s+|write\s+a\s+|make\s+a\s+|are\s+you|do\s+you\s+(?:have|like|feel|remember|think)|how\s+(?:are|do)\s+you|why\s+(?:are|do)\s+you)\b/i;
+const ASSISTANT_META_RE = /^(?:what\s+can\s+you|what\s+do\s+you|how\s+can\s+you|can\s+you\s+(?:help|talk|chat|do|create|make|write|generate|tell\s+me\s+a\s+(?:story|joke))|help\s+me\s+|create\s+a\s+|write\s+a\s+|make\s+a\s+|are\s+you|do\s+you\s+(?:have|like|feel|remember|think)|how\s+(?:are|do)\s+you|why\s+(?:are|do)\s+you|translate\b|übersetze\b|traduce\b|how\s+do\s+you\s+say\b|wie\s+sagt\s+man\b|cómo\s+se\s+dice\b)/i;
 
 function shouldSkipSearch(question) {
-  const q = question.toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+  const q = question.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, "").trim();
   if (!q || SKIP_EXACT.has(q)) return true;
-  if (/(who are you|your name|who made you|who created you|who built you|lemmy|lemai|lemhand)/.test(q)) {
+  if (/(who are you|your name|who made you|who created you|who built you|wer bist du|wie heißt du|quién eres|quien eres|lemmy|lemai|lemhand)/.test(q)) {
     return true;
   }
-  // Creative/task prompts ("create a quiz", "write a story", "help me study") should NOT search Wikipedia
-  if (/^(?:can\s+you\s+)?(?:help\s+me\s+|create\s+a\s+|make\s+a\s+|write\s+a\s+|generate\s+a\s+|give\s+me\s+a\s+quiz)/i.test(q)) {
+  // Translation & creative/task prompts should NOT search Wikipedia!
+  if (/^(?:can\s+you\s+|please\s+|bitte\s+)?(?:translate|übersetze|traduce|how\s+do\s+you\s+say|wie\s+sagt\s+man|cómo\s+se\s+dice|como\s+se\s+dice|help\s+me\s+|create\s+a\s+|make\s+a\s+|write\s+a\s+|generate\s+a\s+|give\s+me\s+a\s+quiz)/i.test(q)) {
     return true;
   }
   const toks = contentTokens(question);
@@ -50,18 +79,19 @@ const FOLLOWUP_RE = /\b(he|him|his|she|her|hers|it|its|they|them|their|there|tha
 const wikiCache = new Map();
 
 export function cleanAscii(text) {
+  // Preserve full UTF-8 Latin/accented characters (äöüßñáéíóú¿¡) & math symbols for LemAI 2.0 Multilingual!
   return String(text || "")
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201c\u201d]/g, '"')
     .replace(/[\u2013\u2014]/g, "-")
     .replace(/\u2026/g, "...")
-    .replace(/[^\n\x20-\x7e]/g, " ")
+    .replace(/[\x00-\x09\x0b-\x1f\x7f]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
 function contentTokens(text) {
-  return (String(text || "").toLowerCase().match(/[a-z0-9]+/g) || [])
+  return (String(text || "").toLowerCase().match(/[\p{L}\p{N}]+/gu) || [])
     .filter((w) => w.length >= 2 && !STOPWORDS.has(w));
 }
 
@@ -363,16 +393,16 @@ function normalizeEntityToken(text) {
 }
 
 function extractCoreQuery(question) {
-  let q = normalizeEntityToken(question.trim().replace(/[?!.\s]+$/, ""));
+  let q = normalizeEntityToken(question.trim().replace(/^[¿¡\s]+|[?!.\s]+$/g, ""));
   q = q.replace(/\s+and\s+(?:where|when|what|how|why|who)\b.*$/i, "").trim();
   const stripped = q.replace(
-    /^(?:(?:hey\s+lemmy|hi\s+lemmy|lemmy|lemai|so|well|wait|ok|okay)[,\s]+)*(?:can\s+you\s+(?:tell\s+me|list|name|search(?:\s+for)?|look\s+up|find)\s+|please\s+(?:list|name|tell\s+me)\s+|list\s+(?:all\s+)?(?:the\s+)?|name\s+(?:all\s+)?(?:the\s+)?|search\s+(?:the\s+web\s+for\s+|for\s+)?|do\s+you\s+know\s+|what\s+can\s+(?:i|you|we)\s+do\s+(?:in|at|near)\s+|what\s+things\s+(?:are\s+there\s+)?to\s+do\s+(?:in|at)\s+|what\s+(?:is|are)\s+the\s+best\s+(?:things|places|food|foods)\s+(?:in|to\s+try\s+in)\s+|what\s+is\s+the\s+|what's\s+the\s+|what\s+is\s+|what's\s+|what\s+are\s+(?:all\s+)?(?:the\s+)?|who\s+is\s+the\s+|who's\s+the\s+|who\s+is\s+|who\s+was\s+|where\s+is\s+the\s+|where\s+is\s+|where's\s+|where\s+does\s+|when\s+was\s+the\s+|when\s+was\s+|when\s+did\s+the\s+|when\s+did\s+|how\s+much\s+(?:does|is|was)\s+(?:the\s+)?|how\s+old\s+is\s+|tell\s+me\s+(?:all\s+)?(?:about\s+)?(?:the\s+)?|explain\s+(?:the\s+)?)/i,
+    /^(?:(?:hey\s+lemmy|hi\s+lemmy|lemmy|lemai|so|well|wait|ok|okay)[,\s]+)*(?:can\s+you\s+(?:tell\s+me|list|name|search(?:\s+for)?|look\s+up|find)\s+|please\s+(?:list|name|tell\s+me)\s+|list\s+(?:all\s+)?(?:the\s+)?|name\s+(?:all\s+)?(?:the\s+)?|search\s+(?:the\s+web\s+for\s+|for\s+)?|do\s+you\s+know\s+|what\s+can\s+(?:i|you|we)\s+do\s+(?:in|at|near)\s+|what\s+things\s+(?:are\s+there\s+)?to\s+do\s+(?:in|at)\s+|what\s+(?:is|are)\s+the\s+best\s+(?:things|places|food|foods)\s+(?:in|to\s+try\s+in)\s+|what\s+is\s+the\s+|what's\s+the\s+|what\s+is\s+|what's\s+|what\s+are\s+(?:all\s+)?(?:the\s+)?|who\s+is\s+the\s+|who's\s+the\s+|who\s+is\s+|who\s+was\s+|where\s+is\s+the\s+|where\s+is\s+|where's\s+|where\s+does\s+|when\s+was\s+the\s+|when\s+was\s+|when\s+did\s+the\s+|when\s+did\s+|how\s+much\s+(?:does|is|was)\s+(?:the\s+)?|how\s+old\s+is\s+|tell\s+me\s+(?:all\s+)?(?:about\s+)?(?:the\s+)?|explain\s+(?:the\s+)?|wann\s+(?:wurde|erschien|kam)\s+(?:die\s+|der\s+|das\s+)?|was\s+(?:ist|sind)\s+(?:die\s+|der\s+|das\s+|ein\s+|eine\s+)?|wer\s+(?:ist|war)\s+(?:der\s+|die\s+)?|wo\s+(?:ist|liegt)\s+(?:die\s+|der\s+|das\s+)?|erkläre\s+(?:mir\s+)?(?:die\s+|der\s+|das\s+)?|erzähl\s+(?:mir\s+)?(?:etwas\s+)?(?:über\s+)?|cuándo\s+(?:salió|se\s+lanzó|nació|fue)\s+(?:la\s+|el\s+)?|cuando\s+(?:salio|se\s+lanzo|nacio|fue)\s+(?:la\s+|el\s+)?|qué\s+(?:es|son)\s+(?:la\s+|el\s+|los\s+|las\s+|un\s+|una\s+)?|que\s+(?:es|son)\s+(?:la\s+|el\s+|los\s+|las\s+)?|quién\s+(?:es|fue)\s+|quien\s+(?:es|fue)\s+|dónde\s+(?:está|queda)\s+(?:la\s+|el\s+)?|cuéntame\s+(?:sobre\s+)?|explica\s+(?:la\s+|el\s+)?)/i,
     ""
   ).trim();
-  // Strip trailing question predicates that hurt Wikipedia AND-search ("... released", "... come out", "... cost")
+  // Strip trailing question predicates in EN/DE/ES
   const cleaned = stripped
-    .replace(/\s+(?:released|release\s+date|launched|launch\s+date|announced|come\s+out|came\s+out|born|died|founded|invented|created|made|cost|price|msrp|worth|start|started|end|ended|happen|happened)$/i, "")
-    .replace(/\b(?:release\s+date|launch\s+date|price|cost|msrp)\s+(?:of|for)\s+(?:the\s+)?/i, "")
+    .replace(/\s+(?:released|release\s+date|launched|launch\s+date|announced|come\s+out|came\s+out|born|died|founded|invented|created|made|cost|price|msrp|worth|start|started|end|ended|happen|happened|veröffentlicht|erschienen|erschien|geboren|gegründet|erfunden|kostet|herausgekommen|lanzado|lanzada|publicado|publicada|nacido|fundado|cuesta)$/i, "")
+    .replace(/\b(?:release\s+date|launch\s+date|price|cost|msrp|hauptstadt\s+von|capital\s+de)\s+(?:of|for)?\s*(?:the\s+|la\s+|el\s+|der\s+|die\s+|das\s+)?/i, "")
     .trim();
   return cleaned.length >= 2 ? cleaned : (stripped.length >= 2 ? stripped : contentTokens(q).slice(0, 6).join(" "));
 }
@@ -804,40 +834,46 @@ function extractStructuredFactFromWikiHtml(html, pageTitle, fullQuestion) {
   return null;
 }
 
-async function fetchDeepWebResults(query, fullQuestion, maxChars, signal) {
+async function fetchDeepWebResults(query, fullQuestion, maxChars, signal, lang = "en") {
   const candidates = buildSearchCandidates(query, fullQuestion);
+  const wikiLangs = lang === "en" ? ["en"] : [lang, "en"];
+  let activeLang = lang;
   let hits = [];
-  for (const cand of candidates) {
-    const sUrl = `https://en.wikipedia.org/w/api.php?` + new URLSearchParams({
-      action: "query", list: "search", srsearch: cand, srlimit: "4", format: "json", origin: "*",
-    });
-    const sRes = await fetch(sUrl, { signal });
-    if (!sRes.ok) continue;
-    const sData = await sRes.json();
-    if (sData?.query?.search?.length) {
-      hits = sData.query.search;
-      break;
+  for (const wl of wikiLangs) {
+    for (const cand of candidates) {
+      const sUrl = `https://${wl}.wikipedia.org/w/api.php?` + new URLSearchParams({
+        action: "query", list: "search", srsearch: cand, srlimit: "4", format: "json", origin: "*",
+      });
+      const sRes = await fetch(sUrl, { signal });
+      if (!sRes.ok) continue;
+      const sData = await sRes.json();
+      if (sData?.query?.search?.length) {
+        hits = sData.query.search;
+        activeLang = wl;
+        break;
+      }
     }
+    if (hits.length) break;
   }
   if (!hits.length) return null;
 
   // Rank search hits BEFORE fetching extracts so we fetch the best article directly (fewer API calls, avoids "List of ..." beating main articles!)
   const normQ = normalizeEntityToken(fullQuestion);
-  const qToks = contentTokens(normQ).filter((t) => !/^(graphics|card|video|released|release|launched|cost|price|when|what)$/.test(t));
+  const qToks = contentTokens(normQ).filter((t) => !/^(graphics|card|video|released|release|launched|cost|price|when|what|grafikkarte|veröffentlicht|erschien|tarjeta|gráfica|salió|lanzó)$/.test(t));
   const seriesNum = normQ.match(/\b([2-9]\d)\d{2}\b/)?.[1] || ""; // e.g. "5060" -> series "50"
   const isListQ = LIST_QUERY_RE.test(fullQuestion);
   const rankedHits = hits.map((h, idx) => {
     const tl = h.title.toLowerCase();
     let score = -idx * 0.8;
-    if (!isListQ && /^list of\b/.test(tl)) score -= 4;
+    if (!isListQ && /^(?:list of|liste der|anexo:)\b/.test(tl)) score -= 4;
     if (tl === query.toLowerCase()) score += 6;
-    if (seriesNum && new RegExp(`\\b${seriesNum}\\s*series\\b`, "i").test(tl)) score += 4.5;
+    if (seriesNum && new RegExp(`\\b${seriesNum}[-\\s]*(?:series|serie)\\b`, "i").test(tl)) score += 4.5;
     score += qToks.filter((t) => tl.includes(t)).length * 1.5;
     return { hit: h, score };
   }).sort((a, b) => b.score - a.score).map((x) => x.hit);
 
   const primaryTitle = rankedHits[0].title;
-  const eUrl = `https://en.wikipedia.org/w/api.php?` + new URLSearchParams({
+  const eUrl = `https://${activeLang}.wikipedia.org/w/api.php?` + new URLSearchParams({
     action: "query", prop: "extracts", explaintext: "1", exchars: "12000", redirects: "1",
     titles: primaryTitle, format: "json", origin: "*",
   });
@@ -855,7 +891,7 @@ async function fetchDeepWebResults(query, fullQuestion, maxChars, signal) {
   const needsTableCheck = Boolean(detectFactIntent(fullQuestion) || extractEntityPattern(fullQuestion));
   if (needsTableCheck) {
     try {
-      const pUrl = `https://en.wikipedia.org/w/api.php?` + new URLSearchParams({
+      const pUrl = `https://${activeLang}.wikipedia.org/w/api.php?` + new URLSearchParams({
         action: "parse", page: primary.title, prop: "text", redirects: "1", format: "json", origin: "*",
       });
       const pRes = await fetch(pUrl, { signal });
@@ -877,14 +913,15 @@ async function fetchDeepWebResults(query, fullQuestion, maxChars, signal) {
   for (const h of rankedHits.slice(0, 3)) {
     sources.push({
       title: h.title,
-      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(h.title.replace(/ /g, "_"))}`,
+      url: `https://${activeLang}.wikipedia.org/wiki/${encodeURIComponent(h.title.replace(/ /g, "_"))}`,
       snippet: stripHtmlTags(h.snippet || "").slice(0, 140),
     });
   }
 
   if (combined.length < 30) return null;
+  const langTag = activeLang === "de" ? " DE" : (activeLang === "es" ? " ES" : "");
   return {
-    source: `Web Search (${sources.length} sources)`,
+    source: `Web Search${langTag} (${sources.length} sources)`,
     topic: primary.title,
     summary: combined.slice(0, maxChars),
     directAnswer,
@@ -974,10 +1011,11 @@ export async function lookupOnlineFacts(question, lastTopic = "", maxChars = 640
       }
     }
 
-    // 4. Parallel Multi-Source Web Search: DuckDuckGo Instant Answer + Deep Multi-Page/Table Search
+    // 4. Parallel Multi-Source Web Search (auto-selects en/de/es Wikipedia based on query language!)
+    const queryLang = detectQueryLanguage(question);
     const [ddgRes, deepRes] = await Promise.all([
       fetchDuckDuckGo(searchQuery, ctrl.signal),
-      fetchDeepWebResults(searchQuery, question, maxChars, ctrl.signal),
+      fetchDeepWebResults(searchQuery, question, maxChars, ctrl.signal, queryLang),
     ]);
 
     let res = deepRes;

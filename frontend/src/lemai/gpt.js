@@ -3,10 +3,40 @@
 // numbers match the PyTorch model. Works in browsers and in Node (for tests).
 
 // ---------------------------------------------------------------- tokenizer
-const PATTERN = /'(?:s|t|re|ve|m|ll|d)| ?[A-Za-z_]+| ?[0-9]{1,3}| ?[^\sA-Za-z0-9_]+|\s+(?!\S)|\s+/g;
+// Supports both legacy ASCII BPE (type="bpe") and GPT-2 style Byte-Level UTF-8 BPE (type="byte_bpe")
+const PATTERN_ASCII = /'(?:s|t|re|ve|m|ll|d)| ?[A-Za-z_]+| ?[0-9]{1,3}| ?[^\sA-Za-z0-9_]+|\s+(?!\S)|\s+/g;
+const PATTERN_UTF8 = /'(?:s|t|re|ve|m|ll|d)| ?[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]+| ?[0-9]{1,3}| ?[^\sA-Za-z\u00C0-\u024F\u1E00-\u1EFF0-9]+|\s+(?!\S)|\s+/g;
+
+function buildByteMaps() {
+  const bs = [];
+  for (let i = 33; i <= 126; i++) bs.push(i);
+  for (let i = 161; i <= 172; i++) bs.push(i);
+  for (let i = 174; i <= 255; i++) bs.push(i);
+  const cs = bs.slice();
+  let n = 0;
+  for (let b = 0; b < 256; b++) {
+    if (!bs.includes(b)) {
+      bs.push(b);
+      cs.push(256 + n);
+      n++;
+    }
+  }
+  const enc = new Array(256);
+  const dec = new Map();
+  for (let i = 0; i < 256; i++) {
+    const ch = String.fromCharCode(cs[i]);
+    enc[bs[i]] = ch;
+    dec.set(ch, bs[i]);
+  }
+  return { enc, dec };
+}
+const { enc: BYTE_ENC, dec: BYTE_DEC } = buildByteMaps();
+const UTF8_ENC = new TextEncoder();
+const UTF8_DEC = new TextDecoder("utf-8", { fatal: false });
 
 export class Tokenizer {
-  constructor({ base_chars, merges }) {
+  constructor({ type, base_chars, merges }) {
+    this.byteLevel = type === "byte_bpe" || (Array.isArray(base_chars) && base_chars.length === 256);
     this.vocab = [...base_chars, ...merges.map(([a, b]) => a + b)];
     this.stoi = new Map(this.vocab.map((t, i) => [t, i]));
     this.ranks = new Map(merges.map(([a, b], r) => [a + "\u0000" + b, r]));
@@ -21,6 +51,9 @@ export class Tokenizer {
     }
     return out;
   }
+  static normalizeUtf8(text) {
+    return String(text || "").replace(/\r\n/g, "\n").replace(/\t/g, "    ");
+  }
   encodeChunk(chunk) {
     if (this.cache.has(chunk)) return this.cache.get(chunk);
     let toks = [...chunk];
@@ -34,14 +67,34 @@ export class Tokenizer {
       toks.splice(at, 2, toks[at] + toks[at + 1]);
     }
     const ids = toks.map((t) => this.stoi.get(t));
-    this.cache.set(chunk, ids);
+    if (this.cache.size < 100000) this.cache.set(chunk, ids);
     return ids;
   }
   encode(text) {
-    return (Tokenizer.normalize(text).match(PATTERN) || []).flatMap((c) => this.encodeChunk(c));
+    if (this.byteLevel) {
+      const chunks = Tokenizer.normalizeUtf8(text).match(PATTERN_UTF8) || [];
+      const ids = [];
+      for (const ch of chunks) {
+        const bytes = UTF8_ENC.encode(ch);
+        let mapped = "";
+        for (let i = 0; i < bytes.length; i++) mapped += BYTE_ENC[bytes[i]];
+        const cIds = this.encodeChunk(mapped);
+        for (let i = 0; i < cIds.length; i++) ids.push(cIds[i]);
+      }
+      return ids;
+    }
+    return (Tokenizer.normalize(text).match(PATTERN_ASCII) || []).flatMap((c) => this.encodeChunk(c));
   }
   decode(ids) {
-    return ids.map((i) => this.vocab[i]).join("");
+    const joined = ids.map((i) => this.vocab[i] ?? "").join("");
+    if (!this.byteLevel) return joined;
+    const out = new Uint8Array(joined.length);
+    let n = 0;
+    for (let i = 0; i < joined.length; i++) {
+      const b = BYTE_DEC.get(joined[i]);
+      if (b !== undefined) out[n++] = b;
+    }
+    return UTF8_DEC.decode(out.subarray(0, n));
   }
 }
 

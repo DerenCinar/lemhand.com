@@ -293,8 +293,9 @@ self.onmessage = async (ev) => {
 
         genIds.push(tokId);
         contextIds.push(tokId);
-        const piece = model.tokenizer.decode([tokId]);
-        fullText += piece;
+        fullText = model.tokenizer.byteLevel
+          ? model.tokenizer.decode(genIds)
+          : fullText + model.tokenizer.decode([tokId]);
 
         if (fullText.includes("\n\n\n") || fullText.includes("\nUser:") || fullText.includes("\nSystem:")) {
           const clean = fullText
