@@ -61,7 +61,25 @@ const showPlusMenu = ref(false)
 const showModels = ref(false)
 const showLegacyModels = ref(false)
 const showNerdSettings = ref(false)
+const showPermissionsMenu = ref(false)
 const sidebarExpanded = ref(false)
+
+// Per-chat Permissions (persisted in localStorage so your defaults stick!)
+const PERMS_KEY = 'lemai_permissions_v1'
+function loadCachedPermissions() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PERMS_KEY) || '{}')
+    return raw && typeof raw === 'object' ? raw : {}
+  } catch {
+    return {}
+  }
+}
+const _savedPerms = loadCachedPermissions()
+const permFiles = ref(_savedPerms.files ?? true)
+const permStudioTools = ref(_savedPerms.studioTools ?? true)
+const permPrivacy = ref(_savedPerms.privacy ?? false)
+const permGDriveRead = ref(_savedPerms.gdriveRead ?? false)
+const permGDriveWrite = ref(_savedPerms.gdriveWrite ?? false)
 const activeRailPanel = ref(null) // null | 'search' | 'settings'
 const searchQuery = ref('')
 const searchInputRef = ref(null)
@@ -140,8 +158,74 @@ const knobTopK = ref(40)
 const knobTopP = ref(0.92)
 const knobRep = ref(1.15)
 const knobLen = ref(150)
-const knobRag = ref(true)
-const knobPyTools = ref(true)
+const knobRag = ref(_savedPerms.webSearch ?? true)
+const knobPyTools = ref(_savedPerms.python ?? true)
+
+function savePermissions() {
+  try {
+    localStorage.setItem(
+      PERMS_KEY,
+      JSON.stringify({
+        webSearch: knobRag.value,
+        python: knobPyTools.value,
+        files: permFiles.value,
+        studioTools: permStudioTools.value,
+        privacy: permPrivacy.value,
+        gdriveRead: permGDriveRead.value,
+        gdriveWrite: permGDriveWrite.value,
+      })
+    )
+  } catch { /* ignore */ }
+}
+
+function togglePermission(key) {
+  if (key === 'webSearch') knobRag.value = !knobRag.value
+  else if (key === 'python') knobPyTools.value = !knobPyTools.value
+  else if (key === 'files') permFiles.value = !permFiles.value
+  else if (key === 'studioTools') permStudioTools.value = !permStudioTools.value
+  else if (key === 'privacy') permPrivacy.value = !permPrivacy.value
+  else if (key === 'gdriveRead') {
+    permGDriveRead.value = !permGDriveRead.value
+    if (!permGDriveRead.value) permGDriveWrite.value = false
+  } else if (key === 'gdriveWrite') {
+    permGDriveWrite.value = !permGDriveWrite.value
+    if (permGDriveWrite.value) permGDriveRead.value = true
+  }
+  savePermissions()
+}
+
+function applyPermissionPreset(preset) {
+  if (preset === 'private') {
+    knobRag.value = false
+    knobPyTools.value = true
+    permFiles.value = true
+    permStudioTools.value = true
+    permPrivacy.value = true
+    permGDriveRead.value = false
+    permGDriveWrite.value = false
+  } else {
+    knobRag.value = true
+    knobPyTools.value = true
+    permFiles.value = true
+    permStudioTools.value = true
+    permPrivacy.value = false
+    permGDriveRead.value = false
+    permGDriveWrite.value = false
+  }
+  savePermissions()
+}
+
+const enabledPermCount = computed(() => {
+  return [
+    knobRag.value,
+    knobPyTools.value,
+    permFiles.value,
+    permStudioTools.value,
+    permPrivacy.value,
+    permGDriveRead.value,
+    permGDriveWrite.value,
+  ].filter(Boolean).length
+})
 
 // Chat state
 const inputText = ref('')
@@ -278,12 +362,20 @@ function setThinking(level) {
   knobRep.value = p.repetitionPenalty
   knobLen.value = p.maxTokens
   knobRag.value = p.rag
+  savePermissions()
 }
 
 function closePopovers() {
   showPlusMenu.value = false
   showModels.value = false
+  showPermissionsMenu.value = false
   activeRailPanel.value = null
+}
+
+function togglePermissionsMenu() {
+  const next = !showPermissionsMenu.value
+  closePopovers()
+  showPermissionsMenu.value = next
 }
 
 function toggleLibrarySidebar() {
@@ -301,12 +393,22 @@ function onSidebarMouseLeave() {
 
 function triggerUpload(kind) {
   showPlusMenu.value = false
+  if (!permFiles.value) {
+    showPermissionsMenu.value = true
+    footStatus.value = 'File & PDF Reading is disabled — enable it in Permissions (top-right).'
+    return
+  }
   if (kind === 'code') codeInputRef.value?.click()
   else if (kind === 'pdf') pdfInputRef.value?.click()
   else fileInputRef.value?.click()
 }
 
 async function onFileSelected(ev, kind) {
+  if (!permFiles.value) {
+    if (ev?.target) ev.target.value = ''
+    showPermissionsMenu.value = true
+    return
+  }
   const files = Array.from(ev?.target?.files || [])
   for (const f of files) {
     try {
@@ -333,6 +435,7 @@ function toggleRailPanel(panel) {
 }
 
 function persistCurrentChat() {
+  if (permPrivacy.value) return
   if (!messages.value.length) return
   const firstUser = messages.value.find((m) => m.role === 'user')
   const title = (firstUser?.text || 'New Chat').replace(/^\[(?:CANVAS|WRITER|PYTHON)\]\s*/i, '').slice(0, 56)
@@ -915,6 +1018,14 @@ async function sendMessage(overrideText = null) {
 
   // Route 0a: Interactive Quiz Tool (/quiz, '+' -> Quiz, or "Create a quiz on ...")
   if (modeForTurn === 'quiz' || autoQuizSpec) {
+    if (!permStudioTools.value) {
+      const denyText = 'Quiz Studio is currently disabled in Permissions. Open **Permissions** in the top-right corner and check **Canvas, Quiz & Writer Tools** to enable it.'
+      messages.value.push({ id: ++reqCounter, role: 'assistant', text: denyText, meta: `${activeModel.value.name} • Permission Required`, streaming: false, copied: false })
+      chatHistory.push({ role: 'Assistant', text: denyText })
+      persistCurrentChat()
+      scrollToBottom()
+      return
+    }
     generating.value = true
     await runQuizGeneration(rawText, turnAttachments, myReqId, autoQuizSpec)
     return
@@ -939,16 +1050,42 @@ async function sendMessage(overrideText = null) {
 
   // Route 1: LemAI Canvas (/canvas)
   if (modeForTurn === 'canvas') {
+    if (!permStudioTools.value) {
+      const denyText = 'LemAI Canvas is currently disabled in Permissions. Open **Permissions** in the top-right corner and check **Canvas, Quiz & Writer Tools** to enable it.'
+      messages.value.push({ id: ++reqCounter, role: 'assistant', text: denyText, meta: `${activeModel.value.name} • Permission Required`, streaming: false, copied: false })
+      chatHistory.push({ role: 'Assistant', text: denyText })
+      persistCurrentChat()
+      scrollToBottom()
+      return
+    }
     generating.value = true
     await runCanvasGeneration(rawText, myReqId)
     return
   }
 
   // Route 2: Built-In LemAI Writer (auto-triggered on essays/stories/reports/emails/rubrics — responds seamlessly as LemAI!)
-  const autoWriteSpec = !modeForTurn && !turnAttachments.length ? detectWritingRequest(rawText) : null
+  const autoWriteSpec = !modeForTurn && !turnAttachments.length && permStudioTools.value ? detectWritingRequest(rawText) : null
   if (modeForTurn === 'writer' || autoWriteSpec) {
+    if (modeForTurn === 'writer' && !permStudioTools.value) {
+      const denyText = 'LemAI Writer is currently disabled in Permissions. Open **Permissions** in the top-right corner and check **Canvas, Quiz & Writer Tools** to enable it.'
+      messages.value.push({ id: ++reqCounter, role: 'assistant', text: denyText, meta: `${activeModel.value.name} • Permission Required`, streaming: false, copied: false })
+      chatHistory.push({ role: 'Assistant', text: denyText })
+      persistCurrentChat()
+      scrollToBottom()
+      return
+    }
     generating.value = true
     await runWriterGeneration(rawText, myReqId, autoWriteSpec)
+    return
+  }
+
+  // Route 2b: Guard explicit /python when Python Sandbox permission is turned off
+  if (modeForTurn === 'python' && !knobPyTools.value) {
+    const denyText = 'Python Sandbox (`LemAI-Py`) is currently disabled in Permissions. Open **Permissions** in the top-right corner and check **Python Sandbox** to run Python code.'
+    messages.value.push({ id: ++reqCounter, role: 'assistant', text: denyText, meta: `${activeModel.value.name} • Permission Required`, streaming: false, copied: false })
+    chatHistory.push({ role: 'Assistant', text: denyText })
+    persistCurrentChat()
+    scrollToBottom()
     return
   }
 
@@ -1486,11 +1623,11 @@ onUnmounted(() => {
         </div>
 
         <label class="knob-check">
-          <input v-model="knobRag" type="checkbox">
+          <input v-model="knobRag" type="checkbox" @change="savePermissions">
           <span>Live Knowledge &amp; Weather Lookup</span>
         </label>
         <label class="knob-check">
-          <input v-model="knobPyTools" type="checkbox">
+          <input v-model="knobPyTools" type="checkbox" @change="savePermissions">
           <span>Auto Internal Python Tool (LemAI-Py)</span>
         </label>
 
@@ -1535,15 +1672,188 @@ onUnmounted(() => {
 
     <!-- MAIN CONTENT AREA (Pure Black + Soft Emerald Radial Glow) -->
     <div class="main-area">
-      <!-- Top-Right Circular Gradient Exit Button (Back to LemHand) -->
-      <RouterLink to="/" class="exit-btn" title="Exit to LemHand">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h7"/>
-          <path d="M11 3v18" opacity="0.35"/>
-          <path d="M15 12h7"/>
-          <polyline points="18.5 8.5 22 12 18.5 15.5"/>
-        </svg>
-      </RouterLink>
+      <!-- Top-Right Controls: Permissions Menu + Circular Gradient Exit Button -->
+      <div class="top-right-controls" @click.stop>
+        <div class="perm-anchor">
+          <button
+            type="button"
+            class="perm-btn"
+            :class="{ open: showPermissionsMenu, private: permPrivacy }"
+            aria-haspopup="true"
+            :aria-expanded="showPermissionsMenu"
+            title="Chat Permissions"
+            @click="togglePermissionsMenu"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              <path d="m9 12 2 2 4-4"/>
+            </svg>
+            <span class="perm-label">Permissions</span>
+            <span v-if="permPrivacy" class="perm-priv-dot" title="Privacy Mode active"></span>
+          </button>
+
+          <div v-if="showPermissionsMenu" class="perm-popover" role="menu" aria-label="Chat Permissions">
+            <div class="perm-head">
+              <div>
+                <strong>Chat Permissions</strong>
+                <small>{{ enabledPermCount }} active • Applies to this chat</small>
+              </div>
+              <span v-if="permPrivacy" class="perm-pill-private">Private</span>
+            </div>
+
+            <div class="perm-list">
+              <button
+                type="button"
+                class="perm-item"
+                :class="{ checked: knobRag }"
+                role="menuitemcheckbox"
+                :aria-checked="knobRag"
+                @click="togglePermission('webSearch')"
+              >
+                <span class="perm-box" :class="{ checked: knobRag }" aria-hidden="true">
+                  <svg v-if="knobRag" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="20 6 9 17 4 12"/>
+                  </svg>
+                </span>
+                <span class="perm-copy">
+                  <strong>Web Search &amp; Weather</strong>
+                  <small>Search EN/DE/ES Wikipedia, DuckDuckGo &amp; live weather</small>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="perm-item"
+                :class="{ checked: knobPyTools }"
+                role="menuitemcheckbox"
+                :aria-checked="knobPyTools"
+                @click="togglePermission('python')"
+              >
+                <span class="perm-box" :class="{ checked: knobPyTools }" aria-hidden="true">
+                  <svg v-if="knobPyTools" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="20 6 9 17 4 12"/>
+                  </svg>
+                </span>
+                <span class="perm-copy">
+                  <strong>Python Sandbox (LemAI-Py)</strong>
+                  <small>Run sandboxed local Python for math &amp; data tasks</small>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="perm-item"
+                :class="{ checked: permFiles }"
+                role="menuitemcheckbox"
+                :aria-checked="permFiles"
+                @click="togglePermission('files')"
+              >
+                <span class="perm-box" :class="{ checked: permFiles }" aria-hidden="true">
+                  <svg v-if="permFiles" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="20 6 9 17 4 12"/>
+                  </svg>
+                </span>
+                <span class="perm-copy">
+                  <strong>File &amp; PDF Reading</strong>
+                  <small>Extract and analyze uploaded PDFs, docs &amp; code</small>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="perm-item"
+                :class="{ checked: permStudioTools }"
+                role="menuitemcheckbox"
+                :aria-checked="permStudioTools"
+                @click="togglePermission('studioTools')"
+              >
+                <span class="perm-box" :class="{ checked: permStudioTools }" aria-hidden="true">
+                  <svg v-if="permStudioTools" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="20 6 9 17 4 12"/>
+                  </svg>
+                </span>
+                <span class="perm-copy">
+                  <strong>Canvas, Quiz &amp; Writer Tools</strong>
+                  <small>Allow interactive webpages, quizzes &amp; documents</small>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="perm-item"
+                :class="{ checked: permPrivacy, 'is-privacy': permPrivacy }"
+                role="menuitemcheckbox"
+                :aria-checked="permPrivacy"
+                @click="togglePermission('privacy')"
+              >
+                <span class="perm-box privacy" :class="{ checked: permPrivacy }" aria-hidden="true">
+                  <svg v-if="permPrivacy" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="20 6 9 17 4 12"/>
+                  </svg>
+                </span>
+                <span class="perm-copy">
+                  <strong>Privacy Mode (No History)</strong>
+                  <small>Keep this chat ephemeral; never save locally</small>
+                </span>
+              </button>
+
+              <div class="perm-sep"><span>Cloud Integrations</span></div>
+
+              <button
+                type="button"
+                class="perm-item"
+                :class="{ checked: permGDriveRead }"
+                role="menuitemcheckbox"
+                :aria-checked="permGDriveRead"
+                @click="togglePermission('gdriveRead')"
+              >
+                <span class="perm-box cloud" :class="{ checked: permGDriveRead }" aria-hidden="true">
+                  <svg v-if="permGDriveRead" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="20 6 9 17 4 12"/>
+                  </svg>
+                </span>
+                <span class="perm-copy">
+                  <strong>Google Drive — Read <span class="perm-tag">Drive</span></strong>
+                  <small>Allow reading files from your connected Drive</small>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="perm-item"
+                :class="{ checked: permGDriveWrite }"
+                role="menuitemcheckbox"
+                :aria-checked="permGDriveWrite"
+                @click="togglePermission('gdriveWrite')"
+              >
+                <span class="perm-box cloud" :class="{ checked: permGDriveWrite }" aria-hidden="true">
+                  <svg v-if="permGDriveWrite" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="20 6 9 17 4 12"/>
+                  </svg>
+                </span>
+                <span class="perm-copy">
+                  <strong>Google Drive — Write <span class="perm-tag">Drive</span></strong>
+                  <small>Allow saving docs &amp; exports to Drive (enables Read)</small>
+                </span>
+              </button>
+            </div>
+
+            <div class="perm-foot">
+              <button type="button" class="perm-foot-btn" @click="applyPermissionPreset('default')">Reset Defaults</button>
+              <button type="button" class="perm-foot-btn private" @click="applyPermissionPreset('private')">Strict Private</button>
+            </div>
+          </div>
+        </div>
+
+        <RouterLink to="/" class="exit-btn" title="Exit to LemHand">
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h7"/>
+            <path d="M11 3v18" opacity="0.35"/>
+            <path d="M15 12h7"/>
+            <polyline points="18.5 8.5 22 12 18.5 15.5"/>
+          </svg>
+        </RouterLink>
+      </div>
 
       <!-- Discreet Floating Model Load Pill -->
       <div v-if="loadVisible" class="load-pill" role="status" aria-live="polite">
@@ -2541,12 +2851,277 @@ onUnmounted(() => {
   );
 }
 
-/* ---------- Top-Right Circular Gradient Exit Button ---------- */
-.exit-btn {
+/* ---------- Top-Right Controls: Permissions Pill + Circular Gradient Exit Button ---------- */
+.top-right-controls {
   position: absolute;
   top: 18px;
   right: 20px;
-  z-index: 30;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.perm-anchor {
+  position: relative;
+}
+
+.perm-btn {
+  height: 44px;
+  padding: 0 15px 0 13px !important;
+  margin: 0 !important;
+  border-radius: 999px !important;
+  border: 1px solid var(--border) !important;
+  background: rgba(24, 24, 27, 0.82) !important;
+  color: var(--text) !important;
+  backdrop-filter: blur(10px);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 7px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.lemai-root[data-lemai-theme="light"] .perm-btn {
+  background: rgba(255, 255, 255, 0.9) !important;
+}
+
+.perm-btn:hover,
+.perm-btn.open {
+  background: var(--bg-pill-hover) !important;
+  border-color: var(--border-strong) !important;
+}
+
+.perm-btn.private {
+  border-color: rgba(168, 85, 247, 0.5) !important;
+}
+
+.perm-priv-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #c084fc;
+  box-shadow: 0 0 8px rgba(192, 132, 252, 0.75);
+}
+
+.perm-popover {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  width: 326px;
+  max-height: min(84vh, 640px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  padding: 11px 12px;
+  border-radius: 18px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  z-index: 60;
+}
+.perm-popover::-webkit-scrollbar { display: none; }
+
+.perm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 10px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 8px;
+}
+
+.perm-head strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.perm-head small {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+.perm-pill-private {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(168, 85, 247, 0.16);
+  color: #c084fc;
+  border: 1px solid rgba(168, 85, 247, 0.35);
+}
+
+.perm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.perm-item {
+  width: 100% !important;
+  display: flex !important;
+  align-items: flex-start !important;
+  justify-content: flex-start !important;
+  gap: 10px;
+  padding: 7px 9px !important;
+  margin: 0 !important;
+  border-radius: 12px !important;
+  border: 1px solid transparent !important;
+  background: rgba(255, 255, 255, 0.025) !important;
+  color: var(--text) !important;
+  font-family: inherit;
+  text-align: left !important;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.lemai-root[data-lemai-theme="light"] .perm-item {
+  background: rgba(15, 35, 24, 0.03) !important;
+}
+
+.perm-item:hover {
+  background: var(--bg-pill-hover) !important;
+  border-color: var(--border) !important;
+}
+
+.perm-item.checked {
+  background: rgba(8, 198, 82, 0.08) !important;
+  border-color: rgba(8, 198, 82, 0.24) !important;
+}
+
+.perm-item.is-privacy {
+  background: rgba(168, 85, 247, 0.1) !important;
+  border-color: rgba(168, 85, 247, 0.3) !important;
+}
+
+.perm-box {
+  width: 19px;
+  height: 19px;
+  margin-top: 1px;
+  border-radius: 6px;
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  background: rgba(0, 0, 0, 0.25);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: #ffffff;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+
+.lemai-root[data-lemai-theme="light"] .perm-box {
+  border-color: rgba(15, 35, 24, 0.28);
+  background: #ffffff;
+}
+
+.perm-box.checked {
+  background: linear-gradient(135deg, #08c652 0%, #10b981 100%);
+  border-color: transparent;
+  box-shadow: 0 2px 8px rgba(8, 198, 82, 0.35);
+}
+
+.perm-box.privacy.checked {
+  background: linear-gradient(135deg, #a855f7 0%, #7c3aed 100%);
+  box-shadow: 0 2px 8px rgba(168, 85, 247, 0.38);
+}
+
+.perm-box.cloud.checked {
+  background: linear-gradient(135deg, #26a99c 0%, #29b6e0 100%);
+  box-shadow: 0 2px 8px rgba(41, 182, 224, 0.35);
+}
+
+.perm-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.perm-copy strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.perm-copy small {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.32;
+}
+
+.perm-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(41, 182, 224, 0.16);
+  color: #38bdf8;
+  letter-spacing: 0.02em;
+}
+
+.perm-sep {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px 2px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+.perm-sep::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.perm-foot {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+}
+
+.perm-foot-btn {
+  padding: 7px 10px !important;
+  margin: 0 !important;
+  border-radius: 10px !important;
+  border: 1px solid var(--border) !important;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.perm-foot-btn:hover {
+  background: var(--bg-pill-hover) !important;
+  color: var(--text) !important;
+  border-color: var(--border-strong) !important;
+}
+
+.perm-foot-btn.private:hover {
+  border-color: rgba(168, 85, 247, 0.45) !important;
+  color: #c084fc !important;
+}
+
+.exit-btn {
   width: 44px;
   height: 44px;
   border-radius: 50% !important;
@@ -2564,9 +3139,22 @@ onUnmounted(() => {
   filter: brightness(1.08);
 }
 
-.lemai-root.has-studio .exit-btn {
+.lemai-root.has-studio .top-right-controls {
   top: 9px;
   right: 12px;
+  gap: 6px;
+}
+
+.lemai-root.has-studio .perm-btn {
+  height: 34px;
+  padding: 0 10px !important;
+}
+
+.lemai-root.has-studio .perm-label {
+  display: none;
+}
+
+.lemai-root.has-studio .exit-btn {
   width: 34px;
   height: 34px;
 }
@@ -3856,7 +4444,7 @@ onUnmounted(() => {
 }
 
 .lemai-root.has-studio .studio-head {
-  padding-right: 54px;
+  padding-right: 96px;
 }
 
 @media (max-width: 900px) {
@@ -3872,7 +4460,11 @@ onUnmounted(() => {
   .composer-dock { padding: 8px 12px 10px; }
   .composer-pill { padding: 7px 9px 7px 12px; gap: 6px; }
   .send-btn { width: 38px; height: 38px; }
-  .exit-btn { top: 12px; right: 12px; width: 38px; height: 38px; }
+  .top-right-controls { top: 12px; right: 12px; gap: 6px; }
+  .perm-btn { height: 38px; padding: 0 11px !important; }
+  .perm-label { display: none; }
+  .perm-popover { width: min(300px, calc(100vw - 24px)); }
+  .exit-btn { width: 38px; height: 38px; }
   .model-popover { right: 0; width: min(290px, 100%); }
   .bubble-stack { max-width: 90%; }
 }

@@ -57,16 +57,40 @@ const SKIP_EXACT = new Set([
 
 const ASSISTANT_META_RE = /^(?:what\s+can\s+you|what\s+do\s+you|how\s+can\s+you|can\s+you\s+(?:help|talk|chat|do|create|make|write|generate|tell\s+me\s+a\s+(?:story|joke))|help\s+me\s+|create\s+a\s+|write\s+a\s+|make\s+a\s+|are\s+you|do\s+you\s+(?:have|like|feel|remember|think)|how\s+(?:are|do)\s+you|why\s+(?:are|do)\s+you|translate\b|übersetze\b|traduce\b|how\s+do\s+you\s+say\b|wie\s+sagt\s+man\b|cómo\s+se\s+dice\b)/i;
 
+const CAPABILITY_OR_PERSONAL_RE = /^(?:(?:hey\s+lemai|hi\s+lemai|please|bitte|por\s+favor)[,\s]+)*(?:can\s+you|could\s+you|would\s+you|will\s+you|are\s+you\s+able\s+to|do\s+you\s+(?:support|allow|have\s+access|read|write|know\s+how\s+to|like|feel|remember|think)|kannst\s+du|könntest\s+du|puedes|podrías)\b/i;
+const EXPLICIT_LOOKUP_RE = /\b(search(?:\s+the\s+web)?|look\s+up|find\s+(?:the\s+)?(?:release\s+date|price|cost|population|capital|winner|score|weather|facts?|info)|check\s+(?:the\s+)?(?:weather|web|online)|tell\s+me\s+(?:about|who|when|where|what\s+is))\b/i;
+const WRITING_OR_ADVICE_RE = /^(?:(?:please|can\s+you|could\s+you)\s+)?(?:write|draft|compose|rewrite|rephrase|proofread|edit|summarize|plan|suggest|recommend|brainstorm|give\s+me\s+(?:\d+\s+)?(?:tips|ideas|advice|reasons|pros|examples|a\s+recipe|a\s+list\s+of\s+ideas|a\s+quiz)|how\s+(?:do\s+i|can\s+i|should\s+i|to)\s+|what\s+should\s+i\s+|should\s+i\s+)/i;
+
 function shouldSkipSearch(question) {
   const q = question.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, "").trim();
   if (!q || SKIP_EXACT.has(q)) return true;
-  if (/(who are you|your name|who made you|who created you|who built you|wer bist du|wie heißt du|quién eres|quien eres|lemmy|lemai|lemhand)/.test(q)) {
+
+  // 1. LemHand / LemAI ecosystem & permissions — answered directly by trained model!
+  if (/(who are you|your name|who made you|who created you|who built you|wer bist du|wie heißt du|quién eres|quien eres|lemmy|lemai|lemhand|lemword|lemsheet|lempresent|bustracker|quizzy|permissions|privacy mode|settings for nerds)/.test(q)) {
     return true;
   }
-  // Translation & creative/task prompts should NOT search Wikipedia!
-  if (/^(?:can\s+you\s+|please\s+|bitte\s+)?(?:translate|übersetze|traduce|how\s+do\s+you\s+say|wie\s+sagt\s+man|cómo\s+se\s+dice|como\s+se\s+dice|help\s+me\s+|create\s+a\s+|make\s+a\s+|write\s+a\s+|generate\s+a\s+|give\s+me\s+a\s+quiz)/i.test(q)) {
+
+  // 2. Translation requests — answered natively by LemAI 2.0 Pro!
+  if (/^(?:can\s+you\s+|please\s+|bitte\s+)?(?:translate|übersetze|traduce|how\s+do\s+you\s+say|wie\s+sagt\s+man|cómo\s+se\s+dice|como\s+se\s+dice)\b/i.test(q)) {
     return true;
   }
+
+  // 3. Capability questions ("Can you do my taxes?", "Can you send an email?", "Can you help me study?")
+  // Skip web search UNLESS the user explicitly asks to search/look up a fact!
+  if (CAPABILITY_OR_PERSONAL_RE.test(q) && !EXPLICIT_LOOKUP_RE.test(q)) {
+    return true;
+  }
+
+  // 4. Writing, creative, advice, everyday how-to & decision prompts ("Give me 5 tips...", "Should I buy...", "How do I boil an egg?")
+  if (WRITING_OR_ADVICE_RE.test(q) && !EXPLICIT_LOOKUP_RE.test(q)) {
+    return true;
+  }
+
+  // 5. HFE logic riddles, transitive ordering & code tracing prompts (never search Wikipedia!)
+  if (/\b(taller\s+than|older\s+than|faster\s+than|sits\s+to\s+the\s+(?:left|right)|overtake\s+the\s+person|pound\s+of\s+feathers|bat\s+and\s+(?:a\s+)?ball|extract\s+only|reply\s+with\s+only|in\s+python,?\s+what\s+does)\b/i.test(q)) {
+    return true;
+  }
+
   const toks = contentTokens(question);
   if (ASSISTANT_META_RE.test(q) && toks.length <= 2) {
     return true;
