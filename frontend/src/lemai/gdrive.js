@@ -1188,7 +1188,7 @@ export function detectDriveIntent(rawText) {
     // Fresh Doc, Sheet, or Slides topic without prior context:
     // e.g. "Create a 6-slide Google Slides about Mars" / "Make a presentation on Photosynthesis in Google Drive"
     const topicM =
-      t.match(/\b(?:about|for|on|regarding|covering|explaining|über|zum\s+thema|sobre)\s+([^\n?!]{2,95})/i) ||
+      t.match(/\b(?:about|for|on|from|based\s+on|using|regarding|covering|explaining|über|zum\s+thema|aus|sobre)\s+([^\n?!]{2,95})/i) ||
       t.match(/\b(?:google\s+(?:slides?|doc(?:ument)?)|presentation|slide\s*deck|präsentation)\s*[:\-]\s*([^\n?!]{2,95})/i);
     const freshTopic = topicM
       ? topicM[1]

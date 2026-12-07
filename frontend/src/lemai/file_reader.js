@@ -44,19 +44,24 @@ async function extractWithPdfJs(arrayBuffer) {
     isEvalSupported: false,
   });
   const pdf = await loadingTask.promise;
-  const pageCount = Math.min(pdf.numPages || 0, 40);
+  const totalPages = pdf.numPages || 0;
+  const pageCap = Math.min(totalPages, 60);
   const pages = [];
 
-  for (let p = 1; p <= pageCount; p++) {
+  for (let p = 1; p <= pageCap; p++) {
     const page = await pdf.getPage(p);
     const tc = await page.getTextContent();
     const pageText = reconstructPageLines(tc.items);
     if (pageText) {
-      pages.push(pageCount > 1 ? `[Page ${p}]\n${pageText}` : pageText);
+      pages.push(totalPages > 1 ? `[Page ${p}]\n${pageText}` : pageText);
     }
   }
   await pdf.destroy?.();
-  return { text: pages.join("\n\n").trim(), pageCount: pdf.numPages || pageCount };
+  return {
+    text: pages.join("\n\n").trim(),
+    pageCount: totalPages || pageCap || (pages.length ? 1 : 0),
+    truncatedPages: totalPages > pageCap,
+  };
 }
 
 // Lightweight fallback if PDF.js worker ever fails to boot in a restricted environment
@@ -88,28 +93,34 @@ function extractTextFromPdfStream(str) {
   return out.join(" ").replace(/\s+/g, " ").trim();
 }
 
-export async function extractPdfText(arrayBuffer) {
+export async function extractPdfTextWithMeta(arrayBuffer) {
   // 1. Primary: Real Mozilla PDF.js extraction (handles CIDFonts, ToUnicode CMaps, Unicode/German umlauts, Word/LaTeX/Google Docs PDFs)
   try {
     const res = await extractWithPdfJs(arrayBuffer);
     if (res.text && res.text.length >= 4) {
-      return res.text;
+      return res;
     }
   } catch {
     // Try no-worker fallback inside PDF.js if worker failed to load
     try {
       const data = new Uint8Array(arrayBuffer.slice(0));
       const pdf = await pdfjsLib.getDocument({ data, disableWorker: true, isEvalSupported: false }).promise;
+      const totalPages = pdf.numPages || 0;
+      const pageCap = Math.min(totalPages, 60);
       const pages = [];
-      for (let p = 1; p <= Math.min(pdf.numPages || 0, 40); p++) {
+      for (let p = 1; p <= pageCap; p++) {
         const page = await pdf.getPage(p);
         const tc = await page.getTextContent();
         const pageText = reconstructPageLines(tc.items);
-        if (pageText) pages.push(pageText);
+        if (pageText) {
+          pages.push(totalPages > 1 ? `[Page ${p}]\n${pageText}` : pageText);
+        }
       }
       await pdf.destroy?.();
       const combined = pages.join("\n\n").trim();
-      if (combined.length >= 4) return combined;
+      if (combined.length >= 4) {
+        return { text: combined, pageCount: totalPages || pageCap || 1, truncatedPages: totalPages > pageCap };
+      }
     } catch { /* fall through to regex fallback */ }
   }
 
@@ -117,10 +128,19 @@ export async function extractPdfText(arrayBuffer) {
   try {
     const raw = new TextDecoder("latin1").decode(arrayBuffer);
     const direct = extractTextFromPdfStream(raw);
-    if (direct.length > 10) return direct;
+    if (direct.length > 10) return { text: direct, pageCount: 1, truncatedPages: false };
   } catch { /* ignore */ }
 
-  return "(Could not extract selectable text from this PDF — it appears to be a scanned image PDF without embedded text.)";
+  return {
+    text: "(Could not extract selectable text from this PDF — it appears to be a scanned image PDF without embedded text.)",
+    pageCount: 0,
+    truncatedPages: false,
+  };
+}
+
+export async function extractPdfText(arrayBuffer) {
+  const res = await extractPdfTextWithMeta(arrayBuffer);
+  return res.text;
 }
 
 export async function readUploadedFile(file, kind = "file") {
@@ -130,11 +150,16 @@ export async function readUploadedFile(file, kind = "file") {
   const isImage = /^image\//i.test(file.type || "");
 
   let content = "";
+  let pageCount = 1;
+  let truncatedPages = false;
   let badge = kind === "code" ? "CODE" : (isPdf ? "PDF" : "FILE");
 
   if (isPdf) {
     const ab = await file.arrayBuffer();
-    content = await extractPdfText(ab);
+    const res = await extractPdfTextWithMeta(ab);
+    content = res.text;
+    pageCount = res.pageCount || (content.match(/\[Page \d+\]/g)?.length || 1);
+    truncatedPages = Boolean(res.truncatedPages);
   } else if (isImage) {
     badge = "IMG";
     content = `[Attached image: ${name} (${(size / 1024).toFixed(1)} KB)]`;
@@ -142,9 +167,9 @@ export async function readUploadedFile(file, kind = "file") {
     content = await file.text();
   }
 
-  const maxChars = 24000;
-  const truncated = content.length > maxChars;
-  const cleanText = truncated ? content.slice(0, maxChars) + "\n...[truncated]" : content;
+  const maxChars = 60000;
+  const truncated = truncatedPages || content.length > maxChars;
+  const cleanText = content.length > maxChars ? content.slice(0, maxChars) + "\n...[truncated]" : content;
 
   return {
     id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -153,5 +178,7 @@ export async function readUploadedFile(file, kind = "file") {
     sizeLabel: size >= 1024 * 1024 ? `${(size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`,
     badge,
     content: cleanText,
+    pageCount,
+    truncated,
   };
 }

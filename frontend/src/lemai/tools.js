@@ -1117,15 +1117,55 @@ async function fetchDeepWebResults(query, fullQuestion, maxChars, signal, lang =
   };
 }
 
-function normalizeTopicForWiki(topic) {
-  return normalizeEntityToken(String(topic || "").trim())
+const VAGUE_PRONOUN_TOPIC_RE = /^(?:(?:about|on|for|regarding|explaining|über|zum\s+thema|sobre)\s+)?(?:(?:how|what|why|wie|was|warum|c[oó]mo|qu[eé])\s+)?(?:it|this|that|they|them|these|those|the\s+(?:pdf|doc|document|file|topic|subject|app|system|thing|stuff|article|text|guide|rubric)|this\s+(?:pdf|doc|document|file|topic|thing|guide|rubric)|something|anything|everything|stuff|things?|es|das|dieses?|diese|diesem|der\s+text|das\s+pdf|dieses\s+pdf|dar[uü]ber|dazu|esto|eso|este\s+pdf|el\s+documento)(?:\s+(?:works?|is|are|does|did|means?|funktioniert|funktionieren|ist|sind|funciona|funcionan|es))?$/i;
+
+export function isVaguePronounTopic(topic) {
+  const cleaned = String(topic || "")
     .replace(/\b(?:with|of|around|about|roughly)?\s*\d+\s*slides?\b/gi, "")
-    .replace(/\b(?:google\s+slides?|slide\s*deck|presentation|powerpoint|google\s+doc(?:ument)?|spreadsheet|csv)\b/gi, "")
+    .replace(/\b(?:google\s+slides?|slide\s*deck|presentation|powerpoint|google\s+doc(?:ument)?|spreadsheet|csv|präsentation)\b/gi, "")
+    .replace(/\b(?:in|into|on|to)\s+(?:my\s+)?(?:google\s+drive|drive)\b/gi, "")
+    .replace(/[?.!,;:"'“”`]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length < 2) return true;
+  return VAGUE_PRONOUN_TOPIC_RE.test(cleaned);
+}
+
+const ACRONYM_WIKI_MAP = [
+  [/^ai$/i, "Artificial intelligence"],
+  [/^ki$/i, "Künstliche Intelligenz"],
+  [/^llms?$/i, "Large language model"],
+  [/^ml$/i, "Machine learning"],
+  [/^nlp$/i, "Natural language processing"],
+  [/^cpu$/i, "Central processing unit"],
+  [/^gpu$/i, "Graphics processing unit"],
+];
+
+function normalizeTopicForWiki(topic) {
+  if (isVaguePronounTopic(topic)) return "";
+  let s = normalizeEntityToken(String(topic || "").trim())
+    .replace(/\b(?:with|of|around|about|roughly)?\s*\d+\s*slides?\b/gi, "")
+    .replace(/\b(?:google\s+slides?|slide\s*deck|presentation|powerpoint|google\s+doc(?:ument)?|spreadsheet|csv|präsentation)\b/gi, "")
     .replace(/\b(?:for\s+(?:a|an|my)?\s*(?:school|class|work|college|university|exam|study)?\s*(?:project|assignment|report|talk|deck)?)\b/gi, "")
     .replace(/\b(?:in|into|on|to)\s+(?:my\s+)?(?:google\s+drive|drive)\b/gi, "")
     .replace(/\s+/g, " ")
     .replace(/[?.!,;:]+$/g, "")
     .trim();
+
+  // Unwrap "how <X> works" / "wie <X> funktioniert" / "cómo funciona <X>" -> "<X>"
+  const howM =
+    s.match(/^how\s+(?:a\s+|an\s+|the\s+)?(.+?)\s+(?:works?|worked|functions?|operates?)$/i) ||
+    s.match(/^wie\s+(?:ein\s+|eine\s+|der\s+|die\s+|das\s+)?(.+?)\s+(?:funktioniert|funktionieren)$/i) ||
+    s.match(/^c[oó]mo\s+funcionan?\s+(?:el\s+|la\s+|los\s+|las\s+)?(.+)$/i);
+  if (howM) {
+    s = howM[1].trim();
+  }
+
+  if (isVaguePronounTopic(s)) return "";
+  for (const [re, expanded] of ACRONYM_WIKI_MAP) {
+    if (re.test(s)) return expanded;
+  }
+  return s;
 }
 
 function cleanWikiSentenceText(raw) {
@@ -1223,6 +1263,7 @@ function parseWikiStructuredSections(extract) {
 }
 
 export async function fetchTopicResearchForQuiz(topic, hintText = "") {
+  if (isVaguePronounTopic(topic)) return null;
   const clean = normalizeTopicForWiki(topic);
   if (clean.length < 2) return null;
   const ctrl = new AbortController();

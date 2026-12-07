@@ -3,7 +3,7 @@ import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { RouterLink } from 'vue-router'
 import lemaiLogo from '../assets/lemai-logo.png'
 import gdriveLogo from '../assets/google-drive-logo.svg'
-import { fetchTopicResearchForQuiz, fetchTopicResearchForSlides, lookupOnlineFacts, tryFetchWeather, trySolveExactReasoning, trySolveMath } from '../lemai/tools.js'
+import { fetchTopicResearchForQuiz, fetchTopicResearchForSlides, isVaguePronounTopic, lookupOnlineFacts, tryFetchWeather, trySolveExactReasoning, trySolveMath } from '../lemai/tools.js'
 import {
   extractPythonToolCode,
   runSandboxedPython,
@@ -11,7 +11,14 @@ import {
   synthesizeMathPythonTool,
 } from '../lemai/py_runner.js'
 import { readUploadedFile } from '../lemai/file_reader.js'
-import { findRelevantDocPassages, isSummaryRequest, summarizeAttachments } from '../lemai/doc_analyzer.js'
+import {
+  answerQuestionFromAttachments,
+  buildSlidesFromAttachments,
+  extractDocumentStructure,
+  findRelevantDocPassages,
+  isSummaryRequest,
+  summarizeAttachments,
+} from '../lemai/doc_analyzer.js'
 import { buildWriterPrompt, detectWritingRequest, ensureWriterOnTopic, fetchWriterWebResearch } from '../lemai/writer_helper.js'
 import { detectQuizRequest, generateInteractiveQuiz } from '../lemai/quiz_helper.js'
 import {
@@ -353,7 +360,7 @@ async function attachDriveFile(file) {
   }
 }
 
-async function saveContentToDriveAction({ name, content, mimeType = 'text/plain', convertToGoogleDoc = false }) {
+async function saveContentToDriveAction({ targetType = 'doc', name, content, mimeType = 'text/plain', convertToGoogleDoc = false, subtitle = '', slidesData = null }) {
   if (!content || !String(content).trim()) return null
   if (!permGDriveWrite.value) {
     permGDriveRead.value = true
@@ -370,7 +377,9 @@ async function saveContentToDriveAction({ name, content, mimeType = 'text/plain'
   driveSaving.value = true
   driveError.value = ''
   try {
-    const saved = await saveToDrive({ name, content, mimeType, convertToGoogleDoc })
+    const saved = targetType !== 'doc'
+      ? await performTypedDriveSave({ targetType, name, content, asGoogleDoc: convertToGoogleDoc, subtitle, slidesData })
+      : await saveToDrive({ name, content, mimeType, convertToGoogleDoc })
     footStatus.value = `Saved "${saved.name}" to Google Drive!`
     return saved
   } catch (err) {
@@ -384,7 +393,21 @@ async function saveContentToDriveAction({ name, content, mimeType = 'text/plain'
 
 async function saveMessageToDrive(msg) {
   if (!msg?.text) return
-  const title = `LemAI Note - ${new Date().toISOString().slice(0, 10)}`
+  if (msg.slidesData?.slides?.length) {
+    const saved = await saveContentToDriveAction({
+      targetType: 'slides',
+      name: msg.slidesData.deckTitle || deriveDocTitle(msg.text),
+      content: msg.text,
+      subtitle: msg.slidesData.subtitle || '',
+      slidesData: msg.slidesData,
+    })
+    if (saved) {
+      msg.driveSavedUrl = saved.webViewLink
+      msg.driveSavedName = saved.name
+    }
+    return
+  }
+  const title = deriveDocTitle(msg.text, `LemAI Note - ${new Date().toISOString().slice(0, 10)}`)
   const saved = await saveContentToDriveAction({
     name: title,
     content: msg.text,
@@ -463,6 +486,7 @@ async function processDriveFileForTask(targetFile, task, rawPrompt, existingIdx 
 
   try {
     const parsed = await readDriveFile(targetFile)
+    rememberChatDocuments([parsed])
 
     // Task 1: Launch Interactive Quiz Studio directly on this Google Drive document!
     if (task === 'quiz') {
@@ -480,43 +504,27 @@ async function processDriveFileForTask(targetFile, task, rawPrompt, existingIdx 
       return
     }
 
-    // Task 2: Specific question about the file -> answer using extracted Drive document passages via LemAI!
-    if (task === 'question' && modelReady.value && worker) {
-      const passages = findRelevantDocPassages([parsed], rawPrompt, 900)
-      if (passages && passages.length > 25) {
-        const myReqId = ++reqCounter
-        currentReqId = myReqId
-        generating.value = true
-        activeMsgIdx = idx
-        messages.value[idx].text = ''
-        messages.value[idx].meta = `${activeModel.value.name} • Google Drive (${targetFile.kindLabel})`
-        messages.value[idx].driveSavedUrl = targetFile.webViewLink
-        messages.value[idx].driveSavedName = targetFile.name
-        messages.value[idx].ragInfo = {
-          source: `Google Drive: ${targetFile.name}`,
-          topic: targetFile.name,
-          summary: passages.slice(0, 420),
-          sources: [{ title: targetFile.name, url: targetFile.webViewLink }],
-        }
-        const prompt =
-          `System: You are LemAI by LemHand. Answer the user's question accurately using ONLY the provided Google Drive document excerpt below. Be concise and helpful.\n\n` +
-          `Google Drive Document (${targetFile.name}):\n${passages}\n\n` +
-          `User: ${rawPrompt}\nAssistant:`
-        worker.postMessage({
-          type: 'generate',
-          reqId: myReqId,
-          prompt,
-          excludePromptFromRep: true,
-          params: {
-            temperature: Math.min(0.35, knobTemp.value),
-            topK: knobTopK.value,
-            topP: knobTopP.value,
-            repetitionPenalty: knobRep.value,
-            maxTokens: Math.max(150, knobLen.value),
-          },
-        })
-        return
+    // Task 2: Specific question about the file -> answer strictly from the full Drive document (no hallucinated model guesses)!
+    if (task === 'question') {
+      const struct = parsed.badge === 'CODE' ? null : extractDocumentStructure(parsed)
+      const answer = answerQuestionFromAttachments([parsed], rawPrompt)
+      messages.value[idx].streaming = false
+      messages.value[idx].text = answer
+      messages.value[idx].meta = `Google Drive • Document Q&A (${targetFile.kindLabel})`
+      messages.value[idx].driveSavedUrl = targetFile.webViewLink
+      messages.value[idx].driveSavedName = targetFile.name
+      messages.value[idx].ragInfo = {
+        source: `Google Drive: ${targetFile.name}`,
+        topic: struct?.detectedTheme || targetFile.name,
+        summary: struct
+          ? `Searched all ${struct.pageCount} page(s) (${struct.wordCount} words)${struct.detectedTheme ? ` • Theme: ${struct.detectedTheme}` : ''}`
+          : `Searched full file (${targetFile.name})`,
+        sources: [{ title: targetFile.name, url: targetFile.webViewLink }],
       }
+      chatHistory.push({ role: 'Assistant', text: answer })
+      persistCurrentChat()
+      scrollToBottom()
+      return
     }
 
     // Task 3 (default / summarize / read): Clean structured summary of the Drive file
@@ -703,13 +711,17 @@ async function handleDriveChatCommand(intent, rawText, passedReqId = null) {
     let bodyContent = contextual.content
     let fallbackTopic = contextual.suggestedTitle
     const cleanFreshTopic = String(intent.freshTopic || '').trim()
+    const refersToDoc = /\b(?:pdf|document|doc|file|attachment|attached|erwartungshorizont|probearbeit|uploaded|study\s+guide)\b/i.test(lowRaw)
     const topicAlreadyInContext = cleanFreshTopic &&
       bodyContent &&
       bodyContent.toLowerCase().includes(cleanFreshTopic.toLowerCase()) &&
       bodyContent.length >= 180
 
-    // Prefer fresh topic research over unrelated older chat turns when user asks for "Google Slides/Doc/Sheet about <topic>"
-    const isFreshTopicRequest = !intent.content && Boolean(cleanFreshTopic) && (!bodyContent || (!refersToPrevious && !topicAlreadyInContext))
+    // Prefer fresh presentation/doc resolution over unrelated older chat turns
+    const isFreshTopicRequest = !intent.content && (
+      (Boolean(cleanFreshTopic) && (!bodyContent || (!refersToPrevious && !topicAlreadyInContext))) ||
+      (intent.targetType === 'slides' && (!bodyContent || isVaguePronounTopic(cleanFreshTopic) || refersToDoc))
+    )
     if (isFreshTopicRequest) {
       bodyContent = ''
       fallbackTopic = intent.title || cleanFreshTopic
@@ -720,7 +732,112 @@ async function handleDriveChatCommand(intent, rawText, passedReqId = null) {
       fallbackTopic = intent.title || cleanFreshTopic
     }
 
-    if (!bodyContent && cleanFreshTopic && (intent.targetType === 'slides' || intent.targetType === 'doc')) {
+    if (!bodyContent && intent.targetType === 'slides' && (cleanFreshTopic || chatDocuments.length || refersToPrevious)) {
+      const statusIdx = messages.value.push({
+        id: ++reqCounter,
+        role: 'assistant',
+        text: `Preparing ${typeLabel}...`,
+        meta: `Google Drive • Preparing ${typeLabel}`,
+        streaming: true,
+        copied: false,
+      }) - 1
+      scrollToBottom()
+
+      const resolved = await resolvePresentationSource({
+        rawText,
+        rawTopic: cleanFreshTopic,
+        requestedCount: intent.slideCount || 0,
+        titleOverride: intent.title || '',
+      })
+
+      if (resolved.needsClarification) {
+        messages.value[statusIdx].streaming = false
+        messages.value[statusIdx].text = resolved.message
+        messages.value[statusIdx].meta = 'Google Drive • Clarification Needed'
+        chatHistory.push({ role: 'Assistant', text: resolved.message })
+        persistCurrentChat()
+        scrollToBottom()
+        return
+      }
+
+      if (resolved.slidesData?.slides?.length) {
+        try {
+          const docName = intent.title || resolved.slidesData.deckTitle || cleanFreshTopic || 'LemAI Presentation'
+          if (messages.value[statusIdx]) {
+            messages.value[statusIdx].text = `Creating ${typeLabel} "${docName}" in Google Drive...`
+            if (resolved.ragInfo) messages.value[statusIdx].ragInfo = resolved.ragInfo
+          }
+          const saved = await performTypedDriveSave({
+            targetType: 'slides',
+            name: docName,
+            content: resolved.markdown,
+            subtitle: resolved.subtitle || resolved.slidesData.subtitle || '',
+            slidesData: resolved.slidesData,
+          })
+          messages.value[statusIdx].streaming = false
+          const slidesNote = saved.slideCount ? ` (${saved.slideCount} slides)` : ''
+          const fullReply = `Created ${typeLabel} "${saved.name}"${slidesNote} in your Google Drive (${driveSession.value?.email || 'connected account'})!\n\n${resolved.markdown}`
+          messages.value[statusIdx].text = fullReply
+          messages.value[statusIdx].meta = `Google Drive • Created ${typeLabel}`
+          messages.value[statusIdx].driveSavedUrl = saved.webViewLink
+          messages.value[statusIdx].driveSavedName = saved.name
+          messages.value[statusIdx].slidesData = resolved.slidesData
+          chatHistory.push({ role: 'Assistant', text: fullReply })
+          persistCurrentChat()
+        } catch (err) {
+          messages.value[statusIdx].streaming = false
+          messages.value[statusIdx].text = formatDriveError(err)
+          messages.value[statusIdx].meta = 'Google Drive • Error'
+          driveSession.value = loadDriveSession()
+        }
+        scrollToBottom()
+        return
+      }
+
+      // Fall back to neural Writer ONLY when concrete topic research was unavailable
+      const fallbackTopicName = resolved.effectiveTopic || cleanFreshTopic
+      const docName = intent.title || fallbackTopicName || 'LemAI Presentation'
+      messages.value.splice(statusIdx, 1)
+      pendingDriveSaveSpec = {
+        targetType: 'slides',
+        title: docName,
+        asGoogleDoc: false,
+        slideCount: intent.slideCount || 0,
+      }
+      const writerPrompt = `Write a ${intent.slideCount ? `${intent.slideCount}-slide ` : ''}presentation outline with factual bullet points about ${fallbackTopicName}`
+      const fallbackWriteSpec = {
+        format: 'Report',
+        tone: 'Informative',
+        length: 'Medium',
+        rubric: 'Clear Slide Titles with ## Headings | 3-4 Specific Factual Bullets per Slide | Key Takeaways Slide',
+        topic: `Structured ${intent.slideCount ? `${intent.slideCount}-slide ` : ''}presentation deck about ${fallbackTopicName}. Format each slide with "## Slide Heading" followed by 3-4 concise factual "- bullet" points.`,
+        facts: '',
+        ragInfo: null,
+      }
+      const myReqId = passedReqId || ++reqCounter
+      currentReqId = myReqId
+      generating.value = true
+      await runWriterGeneration(writerPrompt, myReqId, fallbackWriteSpec)
+      return
+    }
+
+    if (!bodyContent && cleanFreshTopic && intent.targetType === 'doc') {
+      if (isVaguePronounTopic(cleanFreshTopic)) {
+        if (chatDocuments.length) {
+          bodyContent = summarizeAttachments(chatDocuments)
+          fallbackTopic = intent.title || extractDocumentStructure(chatDocuments[0]).detectedTheme || chatDocuments[0].name.replace(/\.[^.]+$/, '')
+        } else {
+          const askTxt = 'What topic would you like this Google Doc to cover? Tell me the subject or upload/paste the text first.'
+          messages.value.push({ id: ++reqCounter, role: 'assistant', text: askTxt, meta: 'Google Drive • Clarification Needed', streaming: false, copied: false })
+          chatHistory.push({ role: 'Assistant', text: askTxt })
+          persistCurrentChat()
+          scrollToBottom()
+          return
+        }
+      }
+    }
+
+    if (!bodyContent && cleanFreshTopic && intent.targetType === 'doc') {
       const docName = intent.title || cleanFreshTopic
       const statusIdx = messages.value.push({
         id: ++reqCounter,
@@ -752,15 +869,7 @@ async function handleDriveChatCommand(intent, rawText, passedReqId = null) {
 
       if (hasRichResearch) {
         try {
-          let slidesData = null
-          let previewBody = ''
-          if (intent.targetType === 'slides') {
-            slidesData = buildSlidesFromResearch(docName, research, intent.slideCount || 0)
-            previewBody = slidesData.markdown
-          } else {
-            previewBody = buildDocFromResearch(docName, research)
-          }
-
+          const previewBody = buildDocFromResearch(docName, research)
           if (messages.value[statusIdx]) {
             messages.value[statusIdx].text = `Creating ${typeLabel} "${docName}" in Google Drive...`
             messages.value[statusIdx].ragInfo = {
@@ -770,17 +879,14 @@ async function handleDriveChatCommand(intent, rawText, passedReqId = null) {
           }
 
           const saved = await performTypedDriveSave({
-            targetType: intent.targetType,
+            targetType: 'doc',
             name: docName,
             content: previewBody,
             asGoogleDoc: intent.asGoogleDoc !== false,
-            subtitle: slidesData?.subtitle || '',
-            slidesData,
           })
 
           messages.value[statusIdx].streaming = false
-          const slidesNote = saved.slideCount ? ` (${saved.slideCount} slides)` : ''
-          const fullReply = `Created ${typeLabel} "${saved.name}"${slidesNote} in your Google Drive (${driveSession.value?.email || 'connected account'})!\n\n${previewBody}`
+          const fullReply = `Created ${typeLabel} "${saved.name}" in your Google Drive (${driveSession.value?.email || 'connected account'})!\n\n${previewBody}`
           messages.value[statusIdx].text = fullReply
           messages.value[statusIdx].meta = `Google Drive • Created ${typeLabel}`
           messages.value[statusIdx].driveSavedUrl = saved.webViewLink
@@ -800,24 +906,18 @@ async function handleDriveChatCommand(intent, rawText, passedReqId = null) {
       // Research unavailable or Web Search disabled -> fall back to neural LemAI Writer and auto-save!
       messages.value.splice(statusIdx, 1)
       pendingDriveSaveSpec = {
-        targetType: intent.targetType,
+        targetType: 'doc',
         title: docName,
         asGoogleDoc: intent.asGoogleDoc !== false,
-        slideCount: intent.slideCount || 0,
+        slideCount: 0,
       }
-      const writerPrompt = intent.targetType === 'slides'
-        ? `Write a ${intent.slideCount ? `${intent.slideCount}-slide ` : ''}presentation outline with factual bullet points about ${cleanFreshTopic}`
-        : `Write a detailed, well-structured guide about ${cleanFreshTopic}`
+      const writerPrompt = `Write a detailed, well-structured guide about ${cleanFreshTopic}`
       const fallbackWriteSpec = {
         format: 'Report',
         tone: 'Informative',
         length: 'Medium',
-        rubric: intent.targetType === 'slides'
-          ? 'Clear Slide Titles with ## Headings | 3-4 Specific Factual Bullets per Slide | Key Takeaways Slide'
-          : 'Clear Introduction | Structured ## Sections | Key Facts & Examples | Summary',
-        topic: intent.targetType === 'slides'
-          ? `Structured ${intent.slideCount ? `${intent.slideCount}-slide ` : ''}presentation deck about ${cleanFreshTopic}. Format each slide with "## Slide Heading" followed by 3-4 concise factual "- bullet" points.`
-          : `Well-structured document about ${cleanFreshTopic} with clear ## headings and informative sections.`,
+        rubric: 'Clear Introduction | Structured ## Sections | Key Facts & Examples | Summary',
+        topic: `Well-structured document about ${cleanFreshTopic} with clear ## headings and informative sections.`,
         facts: '',
         ragInfo: null,
       }
@@ -962,7 +1062,207 @@ const stageRef = ref(null)
 const messages = ref([])
 const generating = ref(false)
 let chatHistory = []
+let chatDocuments = []
 let lastTopic = ''
+
+function rememberChatDocuments(docs) {
+  for (const doc of docs || []) {
+    if (!doc?.name || !doc?.content) continue
+    chatDocuments = [doc, ...chatDocuments.filter((d) => d.name !== doc.name)].slice(0, 4)
+    if (doc.badge !== 'CODE') {
+      const st = extractDocumentStructure(doc)
+      if (st.detectedTheme && !isVaguePronounTopic(st.detectedTheme)) {
+        lastTopic = st.detectedTheme
+      }
+    }
+  }
+}
+
+function isFollowUpDocQuestion(rawText, docs) {
+  if (!docs?.length) return false
+  const t = String(rawText || '').trim()
+  const low = t.toLowerCase()
+  if (!t) return false
+  if (trySolveMath(t)) return false
+  if (/\b(weather|wetter|forecast|temperature|temperatur)\b/i.test(low)) {
+    const inDoc = docs.some((d) => /\b(weather|wetter|temperature|temperatur)\b/i.test(d.content || ''))
+    if (!inDoc) return false
+  }
+  if (/\b(?:pdf|document|doc|file|attachment|attached|rubric|erwartungshorizont|probearbeit|klassenarbeit|aufgabe|aufgaben|textgrundlage|study\s+guide|seite\s*\d+|page\s*\d+|from\s+it|in\s+it|about\s+it|summarize\s+it|explain\s+(?:how\s+)?(?:it|this|that|the\s+topics?)|how\s+(?:it|this|that)\s+works?|what\s+does\s+(?:it|this|that)\s+say|was\s+steht\s+(?:da|drin|im\s+pdf))\b/i.test(low)) {
+    return true
+  }
+  const nameTokens = docs[0].name.toLowerCase().split(/[^a-z0-9äöüß]+/).filter((w) => w.length >= 4)
+  if (nameTokens.some((tok) => low.includes(tok))) return true
+
+  const docCombinedLow = docs.map((d) => String(d.content || '')).join('\n').toLowerCase()
+  const genericWords = new Set(['explain', 'write', 'create', 'make', 'build', 'about', 'what', 'where', 'when', 'which', 'would', 'could', 'should', 'please', 'thanks', 'hello', 'these', 'those', 'their', 'points', 'topics', 'topic', 'thema', 'themen', 'erkläre'])
+  const queryWords = (low.match(/\p{L}[\p{L}\p{N}'-]{2,}/gu) || []).filter((w) => !genericWords.has(w))
+  return queryWords.some((w) => (w.length >= 5 || /^[a-z0-9]{3,4}$/.test(w)) && docCombinedLow.includes(w))
+}
+
+function detectLocalPresentationRequest(rawText) {
+  const t = String(rawText || '').trim()
+  if (t.length < 8) return null
+  if (/\b(html|css|javascript|website|web\s*page|webpage|python|script)\b/i.test(t)) return null
+  if (!/\b(presentation|slide\s*deck|slides?|powerpoint|pr[aä]sentation|folien|presentaci[oó]n|diapositivas)\b/i.test(t)) {
+    return null
+  }
+  const hasAction =
+    /\b(create|make|build|generate|write|draft|prepare|design|give\s+me|turn|convert|erstell(?:e|en)?|mach(?:e|en)?|schreib(?:e|en)?|crea|haz)\b/i.test(t) ||
+    /^(?:a\s+|an\s+)?(?:\d+[-\s]*slides?\s+)?(?:presentation|slide\s*deck|slides?)\s+(?:about|on|for|from|explaining|covering)\b/i.test(t)
+  if (!hasAction) return null
+
+  const scM = t.toLowerCase().match(/\b(\d{1,2})\s*[-\s]?\s*(?:slides?|folien|diapositivas)\b/i)
+  const slideCount = scM ? Math.min(12, Math.max(3, parseInt(scM[1], 10))) : 0
+
+  const topicM =
+    t.match(/\b(?:about|on|for|from|based\s+on|using|explaining|covering|regarding|über|zum\s+thema|aus|sobre)\s+([^\n?!]{2,110})/i) ||
+    t.match(/\b(?:presentation|slide\s*deck|slides?|powerpoint|pr[aä]sentation)\s*[:\-]\s*([^\n?!]{2,110})/i)
+
+  const topic = topicM
+    ? topicM[1]
+        .replace(/\s+(?:with|having|containing)\s+(?:around\s+|about\s+)?\d+\s+(?:slides?|folien|pages?)\b[\s\S]*$/i, '')
+        .replace(/[?.!,;:]+$/g, '')
+        .trim()
+    : ''
+
+  return { topic, slideCount }
+}
+
+function buildLemAIPresentation(requestedCount = 0) {
+  const slides = [
+    {
+      title: 'How LemAI Works: Overview',
+      bullets: [
+        'Runs neural language models locally in your browser via WebAssembly and WebGPU without external servers.',
+        'Model weights load from same-origin encrypted .lmai shards inside the browser session.',
+        'Combines neural generation with deterministic tools for Math, Code, Python, PDFs, Quizzes, and Google Drive.',
+      ],
+    },
+    {
+      title: 'Full Document & PDF Reader',
+      bullets: [
+        'Extracts selectable text locally using Mozilla PDF.js across up to 60 pages and 60,000 characters.',
+        'Indexes page markers, numbered rubrics, bullet lists, and main themes across all pages.',
+        'Answers follow-up questions and builds slide decks directly from your uploaded document.',
+      ],
+    },
+    {
+      title: 'Built-In Studios & Python Sandbox',
+      bullets: [
+        'Canvas creates live HTML/JS apps and previews; Writer drafts structured essays, reports, and stories.',
+        'Quiz Studio generates interactive multiple-choice quizzes from web research or uploaded PDFs.',
+        'LemAI-Py executes validated Python calculations inside an isolated Pyodide WebAssembly worker.',
+      ],
+    },
+    {
+      title: 'Privacy, Permissions & Google Drive',
+      bullets: [
+        'Granular Permissions menu lets you toggle Web Search, Python Sandbox, Studios, and Google Drive scopes.',
+        'Supports Google Drive search, full document summarization, and creating Google Docs, Sheets, and Slides.',
+        'When Web Search is enabled, factual queries cite real multi-source web articles directly in chat.',
+      ],
+    },
+  ]
+  const trimmed = requestedCount > 0 ? slides.slice(0, Math.max(3, requestedCount - 1)) : slides
+  const mdParts = ['# How LemAI Works']
+  for (const sl of trimmed) {
+    mdParts.push(`## ${sl.title}\n${sl.bullets.map((b) => `- ${b}`).join('\n')}`)
+  }
+  return {
+    slidesData: {
+      deckTitle: 'How LemAI Works',
+      subtitle: 'Browser-Local AI Architecture • LemHand Ecosystem',
+      slides: trimmed,
+    },
+    subtitle: 'Browser-Local AI Architecture • LemHand Ecosystem',
+    markdown: mdParts.join('\n\n'),
+    ragInfo: {
+      source: 'LemAI Built-In Architecture',
+      topic: 'How LemAI Works',
+      summary: 'Explains how LemAI runs models, reads full PDFs, isolates Python, and connects Google Drive.',
+    },
+  }
+}
+
+async function resolvePresentationSource({ rawText = '', rawTopic = '', requestedCount = 0, titleOverride = '' } = {}) {
+  const lowRaw = String(rawText || '').toLowerCase()
+  const refersToSelf = /\bhow\s+(?:lemai|this\s+app|you|this\s+ai|lemhand)\s+works?\b/i.test(lowRaw)
+  if (refersToSelf) {
+    return buildLemAIPresentation(requestedCount)
+  }
+
+  const refersToDoc = /\b(?:pdf|document|doc|file|attachment|attached|erwartungshorizont|probearbeit|uploaded|study\s+guide)\b/i.test(lowRaw)
+  const isVague = !rawTopic || isVaguePronounTopic(rawTopic)
+
+  if (isVague || refersToDoc) {
+    // Priority A: Active PDF / uploaded document in current chat session
+    if (chatDocuments.length) {
+      const built = buildSlidesFromAttachments(chatDocuments, titleOverride, requestedCount)
+      if (built?.slides?.length) {
+        return {
+          slidesData: { deckTitle: built.deckTitle, subtitle: built.subtitle, slides: built.slides },
+          subtitle: built.subtitle,
+          markdown: built.markdown,
+          ragInfo: {
+            source: `Full Document Read (${built.sourceTitle})`,
+            topic: built.deckTitle,
+            summary: `Built ${built.slides.length + 1} slides directly from ${built.sourceTitle} (${built.pageCount} page(s), ${built.wordCount} words).`,
+          },
+        }
+      }
+    }
+
+    // Priority B: Recent concrete conversation topic (if available and not itself vague)
+    const fallbackTopic = String(lastTopic || '').trim()
+    if (fallbackTopic && !isVaguePronounTopic(fallbackTopic)) {
+      if (knobRag.value) {
+        const research = await fetchTopicResearchForSlides(fallbackTopic, rawText).catch(() => null)
+        if (research && (((research.leadSentences?.length || 0) + (research.sections?.length || 0)) >= 2 || String(research.text || '').length >= 250)) {
+          const deck = buildSlidesFromResearch(titleOverride || fallbackTopic, research, requestedCount)
+          return {
+            slidesData: { deckTitle: deck.deckTitle, subtitle: deck.subtitle, slides: deck.slides },
+            subtitle: deck.subtitle,
+            markdown: deck.markdown,
+            ragInfo: {
+              query: research.title || fallbackTopic,
+              sources: research.sources || (research.url ? [{ title: research.title, url: research.url }] : []),
+            },
+          }
+        }
+      }
+      return { effectiveTopic: fallbackTopic }
+    }
+
+    // Priority C: Do NOT hallucinate (e.g. Mario 64) or look up a random album for "how it works"!
+    return {
+      needsClarification: true,
+      message: 'What topic should I build the presentation about? You can upload a PDF or tell me the subject (for example, `"Create a presentation about how Large Language Models work"` or `"Create Google Slides about Mars"`).',
+    }
+  }
+
+  // Concrete requested topic -> fetch structured Wikipedia facts when Web Search is ON
+  const docTitle = titleOverride || rawTopic
+  if (knobRag.value) {
+    const research = await fetchTopicResearchForSlides(rawTopic, rawText).catch(() => null)
+    if (research && (((research.leadSentences?.length || 0) + (research.sections?.length || 0)) >= 2 || String(research.text || '').length >= 250)) {
+      const deck = buildSlidesFromResearch(docTitle, research, requestedCount)
+      if (!isVaguePronounTopic(research.title)) lastTopic = research.title
+      return {
+        slidesData: { deckTitle: deck.deckTitle, subtitle: deck.subtitle, slides: deck.slides },
+        subtitle: deck.subtitle,
+        markdown: deck.markdown,
+        ragInfo: {
+          query: research.title || rawTopic,
+          sources: research.sources || (research.url ? [{ title: research.title, url: research.url }] : []),
+        },
+      }
+    }
+  }
+
+  if (!isVaguePronounTopic(rawTopic)) lastTopic = rawTopic
+  return { effectiveTopic: rawTopic }
+}
 let reqCounter = 0
 let currentReqId = 0
 let activeMsgIdx = -1
@@ -1219,6 +1519,7 @@ function loadSavedChat(chat) {
   currentChatId = chat.id
   messages.value = (chat.messages || []).map((m) => ({ ...m, streaming: false, copied: false }))
   chatHistory = messages.value.map((m) => ({ role: m.role === 'user' ? 'User' : 'Assistant', text: m.text }))
+  chatDocuments = []
   canvasHtml.value = chat.canvasHtml || ''
   canvasTitle.value = chat.canvasTitle || 'LemAI Canvas'
   writerDoc.value = chat.writerDoc || ''
@@ -1433,6 +1734,7 @@ function newChat() {
   persistCurrentChat()
   currentChatId = `chat_${Date.now()}`
   chatHistory = []
+  chatDocuments = []
   lastTopic = ''
   messages.value = []
   activeMsgIdx = -1
@@ -1742,9 +2044,15 @@ async function sendMessage(overrideText = null) {
 
   const autoQuizSpec = !modeForTurn ? detectQuizRequest(rawText, turnAttachments.length > 0) : null
   const driveIntent = !modeForTurn && !autoQuizSpec ? detectDriveIntent(rawText) : null
+  const localPresSpec = !modeForTurn && !autoQuizSpec && !driveIntent ? detectLocalPresentationRequest(rawText) : null
+  const effectiveDocsForCheck = turnAttachments.length ? turnAttachments : chatDocuments
+  const isDocQuestionForCheck = turnAttachments.length > 0 || (
+    !modeForTurn && !autoQuizSpec && !driveIntent && !localPresSpec &&
+    isFollowUpDocQuestion(rawText, effectiveDocsForCheck)
+  )
 
-  // Main chat needs base model ready; Canvas/Quiz/Writer/Python/Google Drive can launch immediately!
-  if (!modeForTurn && !autoQuizSpec && !driveIntent && !modelReady.value) return
+  // Main chat needs base model ready; Canvas/Quiz/Writer/Python/Google Drive/Presentations/Doc Q&A can launch immediately!
+  if (!modeForTurn && !autoQuizSpec && !driveIntent && !localPresSpec && !isDocQuestionForCheck && !modelReady.value) return
 
   inputText.value = ''
   attachments.value = []
@@ -1752,6 +2060,7 @@ async function sendMessage(overrideText = null) {
   closePopovers()
   sidebarExpanded.value = false
   isLanding.value = false
+  if (turnAttachments.length) rememberChatDocuments(turnAttachments)
 
   const attPrefix = turnAttachments.length
     ? turnAttachments.map((a) => `[${a.badge}: ${a.name}]`).join(' ') + '\n'
@@ -1786,22 +2095,105 @@ async function sendMessage(overrideText = null) {
       return
     }
     generating.value = true
-    await runQuizGeneration(rawText, turnAttachments, myReqId, autoQuizSpec)
+    const quizDocs = turnAttachments.length ? turnAttachments : chatDocuments
+    await runQuizGeneration(rawText, quizDocs, myReqId, autoQuizSpec)
     return
   }
 
-  // Route 0b: Uploaded File / Code / PDF Summary (works cleanly for PDFs, docs, code, CSV, JSON!)
-  if (turnAttachments.length && isSummaryRequest(rawText, true)) {
-    const summaryText = summarizeAttachments(turnAttachments)
+  // Route 0a.5: In-chat Presentation / Slide Deck builder (uses uploaded PDF, active topic, or verified Wikipedia research — never guesses vague pronouns!)
+  if (localPresSpec) {
+    const statusIdx = messages.value.push({
+      id: ++reqCounter,
+      role: 'assistant',
+      text: localPresSpec.topic && !isVaguePronounTopic(localPresSpec.topic)
+        ? `Researching "${localPresSpec.topic}" to build your presentation...`
+        : 'Preparing your presentation...',
+      meta: `${activeModel.value.name} • Presentation`,
+      streaming: true,
+      copied: false,
+    }) - 1
+    scrollToBottom()
+
+    const resolved = await resolvePresentationSource({
+      rawText,
+      rawTopic: localPresSpec.topic,
+      requestedCount: localPresSpec.slideCount || 0,
+    })
+    if (currentReqId !== myReqId) return
+
+    if (resolved.needsClarification) {
+      messages.value[statusIdx].streaming = false
+      messages.value[statusIdx].text = resolved.message
+      messages.value[statusIdx].meta = `${activeModel.value.name} • Clarification Needed`
+      chatHistory.push({ role: 'Assistant', text: resolved.message })
+      persistCurrentChat()
+      scrollToBottom()
+      return
+    }
+
+    if (resolved.slidesData?.slides?.length) {
+      messages.value[statusIdx].streaming = false
+      messages.value[statusIdx].text = resolved.markdown
+      messages.value[statusIdx].meta = `${activeModel.value.name} • Presentation (${resolved.slidesData.slides.length + 1} slides)`
+      messages.value[statusIdx].slidesData = resolved.slidesData
+      if (resolved.ragInfo) messages.value[statusIdx].ragInfo = resolved.ragInfo
+      chatHistory.push({ role: 'Assistant', text: resolved.markdown })
+      persistCurrentChat()
+      scrollToBottom()
+      return
+    }
+
+    // Fallback to neural Writer if research unavailable for a concrete topic (e.g. creative or offline topic)
+    messages.value.splice(statusIdx, 1)
+    if (worker && permStudioTools.value) {
+      const targetTopic = resolved.effectiveTopic || localPresSpec.topic || rawText
+      const slideWriteSpec = {
+        format: 'Report',
+        tone: 'Informative',
+        length: 'Medium',
+        rubric: 'Clear Slide Titles with ## Headings | 3-4 Specific Factual Bullets per Slide | Key Takeaways Slide',
+        topic: `Structured ${localPresSpec.slideCount ? `${localPresSpec.slideCount}-slide ` : ''}presentation deck about ${targetTopic}. Format each slide with "## Slide Heading" followed by 3-4 concise factual "- bullet" points.`,
+        facts: '',
+        ragInfo: null,
+      }
+      generating.value = true
+      await runWriterGeneration(rawText, myReqId, slideWriteSpec)
+      return
+    }
+
+    const unavailableTxt = 'I could not retrieve online facts for that presentation topic right now (and the offline Writer is unavailable or turned off). Enable Web Search in Settings/Permissions or attach a PDF document!'
+    messages.value.push({ id: ++reqCounter, role: 'assistant', text: unavailableTxt, meta: `${activeModel.value.name} • Presentation`, streaming: false, copied: false })
+    chatHistory.push({ role: 'Assistant', text: unavailableTxt })
+    persistCurrentChat()
+    scrollToBottom()
+    return
+  }
+
+  // Route 0b: Full-Document PDF/File Summary & Follow-up Grounded Q&A (reads all pages; never hands off to small GPT to hallucinate!)
+  if (isDocQuestionForCheck) {
+    const activeDocs = turnAttachments.length ? turnAttachments : chatDocuments
+    const answerText = answerQuestionFromAttachments(activeDocs, rawText)
+    const primaryStruct = activeDocs[0]?.badge === 'CODE' ? null : extractDocumentStructure(activeDocs[0])
+    const totalWords = activeDocs.reduce((acc, d) => acc + (String(d.content || '').trim().split(/\s+/).filter(Boolean).length), 0)
+    const totalPages = primaryStruct ? primaryStruct.pageCount : 1
+    const anyTrunc = activeDocs.some((d) => d.truncated)
+
     messages.value.push({
       id: ++reqCounter,
       role: 'assistant',
-      text: summaryText,
-      meta: `${activeModel.value.name} • File Summary`,
+      text: answerText,
+      meta: `${activeModel.value.name} • ${turnAttachments.length || isSummaryRequest(rawText, true) ? 'Full Document Read' : 'Document Q&A'}`,
+      ragInfo: {
+        source: `Full Document Read (${activeDocs.map((d) => `${d.name}${d.pageCount > 1 ? ` • ${d.pageCount} pages` : ''}`).join(', ')})`,
+        topic: primaryStruct?.detectedTheme || activeDocs[0].name,
+        summary: primaryStruct
+          ? `Read ${totalPages} page(s) • ${totalWords} words (${anyTrunc ? 'first 60,000 chars' : 'complete text'})${primaryStruct.detectedTheme ? ` • Main Theme: ${primaryStruct.detectedTheme}` : ''}`
+          : `Read complete ${activeDocs[0].name} (${totalWords} words)`,
+      },
       streaming: false,
       copied: false,
     })
-    chatHistory.push({ role: 'Assistant', text: summaryText })
+    chatHistory.push({ role: 'Assistant', text: answerText })
     persistCurrentChat()
     scrollToBottom()
     return

@@ -169,6 +169,8 @@ export function ensureWriterOnTopic(fullDoc, spec) {
   const drifted = (
     (/\b(lantern of europa|mara maintained|ocean conservation|the moon is earth)\b/i.test(bodyLow)
       && !/\b(europa|moon|ocean)\b/i.test(topicLow))
+    || (/\b(super\s+mario|mario\s+64|mitosis|meiosis|photosynthesis|chloroplasts?)\b/i.test(bodyLow)
+      && !/\b(mario|mitosis|meiosis|photosynthesis|chloroplast|biology)\b/i.test(topicLow))
     || !allSubjectsInBody
     || bodyOnly.length < 140
   );
