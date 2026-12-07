@@ -26,7 +26,7 @@ import {
   detectDriveIntent,
   disconnectGoogleDrive,
   formatDriveError,
-  getSavedGoogleClientId,
+  getCustomGoogleClientIdOverride,
   hasWriteScope,
   listDriveFiles,
   loadDriveSession,
@@ -251,7 +251,7 @@ const driveSearchQuery = ref('')
 const driveLoadingFiles = ref(false)
 const driveAttachingId = ref('')
 const showDriveClientConfig = ref(false)
-const customGoogleClientId = ref(getSavedGoogleClientId())
+const customGoogleClientId = ref(getCustomGoogleClientIdOverride())
 
 const driveConnected = computed(() => Boolean(driveSession.value?.accessToken))
 const driveHasWrite = computed(() => hasWriteScope(driveSession.value))
@@ -269,7 +269,7 @@ async function connectDriveAction(requireWrite = null) {
   try {
     const sess = await connectGoogleDrive({
       write: wantWrite,
-      customClientId: customGoogleClientId.value || null,
+      customClientId: customGoogleClientId.value.trim() || null,
     })
     driveSession.value = sess
     permGDriveRead.value = true

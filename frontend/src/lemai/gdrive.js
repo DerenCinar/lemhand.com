@@ -17,6 +17,7 @@ const SCOPE_PROFILE = "https://www.googleapis.com/auth/userinfo.email https://ww
 
 const SESSION_KEY = "lemai_gdrive_session_v1";
 const CLIENT_ID_KEY = "lemai_gdrive_client_id_v1";
+const DEFAULT_GOOGLE_CLIENT_ID = "148302455321-ia7ksknut5euadchpnqa3jv78d6qvoc9.apps.googleusercontent.com";
 
 const MIME_GDOC = "application/vnd.google-apps.document";
 const MIME_GSHEET = "application/vnd.google-apps.spreadsheet";
@@ -43,7 +44,15 @@ export function getSavedGoogleClientId() {
     const envId = (import.meta?.env?.VITE_GOOGLE_CLIENT_ID || "").trim();
     if (envId) return envId;
   } catch { /* ignore */ }
-  return "";
+  return DEFAULT_GOOGLE_CLIENT_ID;
+}
+
+export function getCustomGoogleClientIdOverride() {
+  try {
+    return (localStorage.getItem(CLIENT_ID_KEY) || "").trim();
+  } catch {
+    return "";
+  }
 }
 
 export function setSavedGoogleClientId(clientId) {
@@ -220,10 +229,11 @@ export function formatDriveError(err) {
       "Or paste your own Google OAuth Web Client ID in Permissions -> Custom OAuth Client ID."
     );
   }
-  if (code === "auth/unauthorized-domain" || /unauthorized-domain/i.test(msg)) {
+  if (code === "auth/unauthorized-domain" || /unauthorized-domain|origin_mismatch|redirect_uri_mismatch/i.test(msg)) {
     return (
-      "This domain is not yet listed in Firebase Authorized Domains for `lemhand-6de2a`.\n" +
-      "Add it at: https://console.firebase.google.com/project/lemhand-6de2a/authentication/settings"
+      "This origin is not yet listed in your Google OAuth Client's Authorized JavaScript origins.\n" +
+      "Add https://lemhand.com (and http://localhost:5173 for local dev) at:\n" +
+      "https://console.cloud.google.com/apis/credentials?project=lemhand-6de2a"
     );
   }
   if (code === "auth/popup-blocked") {
