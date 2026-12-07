@@ -2,6 +2,7 @@
 import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { RouterLink } from 'vue-router'
 import lemaiLogo from '../assets/lemai-logo.png'
+import gdriveLogo from '../assets/google-drive-logo.svg'
 import { fetchTopicResearchForQuiz, lookupOnlineFacts, tryFetchWeather, trySolveExactReasoning, trySolveMath } from '../lemai/tools.js'
 import {
   extractPythonToolCode,
@@ -25,6 +26,7 @@ import {
   connectGoogleDrive,
   detectDriveIntent,
   disconnectGoogleDrive,
+  findDriveMatches,
   formatDriveError,
   getCustomGoogleClientIdOverride,
   hasWriteScope,
@@ -436,6 +438,111 @@ async function saveCanvasToDrive() {
   }
 }
 
+async function processDriveFileForTask(targetFile, task, rawPrompt, existingIdx = -1) {
+  let idx = existingIdx
+  if (idx < 0) {
+    idx = messages.value.push({
+      id: ++reqCounter,
+      role: 'assistant',
+      text: `Reading "${targetFile.name}" (${targetFile.kindLabel}) from Google Drive...`,
+      meta: `Google Drive • ${targetFile.kindLabel}`,
+      streaming: true,
+      copied: false,
+    }) - 1
+  } else if (messages.value[idx]) {
+    messages.value[idx].text = `Reading "${targetFile.name}" (${targetFile.kindLabel}) from Google Drive...`
+    messages.value[idx].streaming = true
+  }
+  scrollToBottom()
+
+  try {
+    const parsed = await readDriveFile(targetFile)
+
+    // Task 1: Launch Interactive Quiz Studio directly on this Google Drive document!
+    if (task === 'quiz') {
+      if (messages.value[idx]) messages.value.splice(idx, 1)
+      if (!permStudioTools.value) {
+        const denyText = 'Quiz Studio is currently disabled in Permissions. Open Permissions in the top-right corner and check Canvas, Quiz & Writer Tools to enable it.'
+        messages.value.push({ id: ++reqCounter, role: 'assistant', text: denyText, meta: 'Google Drive • Permission Required', streaming: false, copied: false })
+        scrollToBottom()
+        return
+      }
+      const myReqId = ++reqCounter
+      currentReqId = myReqId
+      generating.value = true
+      await runQuizGeneration(rawPrompt || `Create a quiz on ${targetFile.name}`, [parsed], myReqId, null)
+      return
+    }
+
+    // Task 2: Specific question about the file -> answer using extracted Drive document passages via LemAI!
+    if (task === 'question' && modelReady.value && worker) {
+      const passages = findRelevantDocPassages([parsed], rawPrompt, 900)
+      if (passages && passages.length > 25) {
+        const myReqId = ++reqCounter
+        currentReqId = myReqId
+        generating.value = true
+        activeMsgIdx = idx
+        messages.value[idx].text = ''
+        messages.value[idx].meta = `${activeModel.value.name} • Google Drive (${targetFile.kindLabel})`
+        messages.value[idx].driveSavedUrl = targetFile.webViewLink
+        messages.value[idx].driveSavedName = targetFile.name
+        messages.value[idx].ragInfo = {
+          source: `Google Drive: ${targetFile.name}`,
+          topic: targetFile.name,
+          summary: passages.slice(0, 420),
+          sources: [{ title: targetFile.name, url: targetFile.webViewLink }],
+        }
+        const prompt =
+          `System: You are LemAI by LemHand. Answer the user's question accurately using ONLY the provided Google Drive document excerpt below. Be concise and helpful.\n\n` +
+          `Google Drive Document (${targetFile.name}):\n${passages}\n\n` +
+          `User: ${rawPrompt}\nAssistant:`
+        worker.postMessage({
+          type: 'generate',
+          reqId: myReqId,
+          prompt,
+          excludePromptFromRep: true,
+          params: {
+            temperature: Math.min(0.35, knobTemp.value),
+            topK: knobTopK.value,
+            topP: knobTopP.value,
+            repetitionPenalty: knobRep.value,
+            maxTokens: Math.max(150, knobLen.value),
+          },
+        })
+        return
+      }
+    }
+
+    // Task 3 (default / summarize / read): Clean structured summary of the Drive file
+    const summary = summarizeAttachments([parsed])
+    messages.value[idx].streaming = false
+    messages.value[idx].text = summary
+    messages.value[idx].meta = `Google Drive • ${task === 'summarize' ? 'Summary' : 'Read'} (${targetFile.kindLabel})`
+    messages.value[idx].driveSavedUrl = targetFile.webViewLink
+    messages.value[idx].driveSavedName = targetFile.name
+    chatHistory.push({ role: 'Assistant', text: summary })
+    persistCurrentChat()
+  } catch (err) {
+    if (messages.value[idx]) {
+      messages.value[idx].streaming = false
+      messages.value[idx].text = formatDriveError(err)
+      messages.value[idx].meta = 'Google Drive • Error'
+    }
+    driveSession.value = loadDriveSession()
+  }
+  scrollToBottom()
+}
+
+async function selectDriveChip(msg, df) {
+  if (msg?.driveTask) {
+    // Disambiguation click -> immediately read & run the original requested task!
+    msg.driveFiles = []
+    await processDriveFileForTask(df, msg.driveTask, msg.drivePrompt || '')
+    return
+  }
+  await attachDriveFile(df)
+}
+
 async function handleDriveChatCommand(intent, rawText) {
   // 1. Write / Save to Google Drive
   if (intent.action === 'write') {
@@ -490,7 +597,7 @@ async function handleDriveChatCommand(intent, rawText) {
     return
   }
 
-  // 2. Read / List / Search Google Drive
+  // 2. Read / Smart Find / List Google Drive
   if (!permGDriveRead.value) {
     const txt = 'Google Drive Read access is currently turned off. Open Permissions in the top-right corner, check Google Drive — Read, and click Connect Google Drive to let me browse and read your files.'
     messages.value.push({ id: ++reqCounter, role: 'assistant', text: txt, meta: 'Google Drive • Permission Required', driveAction: 'connect-read', streaming: false, copied: false })
@@ -500,7 +607,7 @@ async function handleDriveChatCommand(intent, rawText) {
     return
   }
   if (!driveConnected.value) {
-    const txt = 'Google Drive Read is enabled, and you can connect your Google account in one click below to let me list, read, summarize, or quiz you on your Drive files!'
+    const txt = 'Google Drive Read is enabled, and you can connect your Google account in one click below to let me find, read, summarize, or quiz you on your Drive files!'
     messages.value.push({ id: ++reqCounter, role: 'assistant', text: txt, meta: 'Google Drive • Connect Account', driveAction: 'connect-read', streaming: false, copied: false })
     chatHistory.push({ role: 'Assistant', text: txt })
     persistCurrentChat()
@@ -519,39 +626,46 @@ async function handleDriveChatCommand(intent, rawText) {
   scrollToBottom()
 
   try {
-    const files = await listDriveFiles({ query: intent.query || '', pageSize: intent.action === 'read' ? 6 : 12 })
-    if (!files.length) {
+    // Smart File Lookup: find exact file automatically; only ask if multiple similar files exist!
+    if (intent.query) {
+      const match = await findDriveMatches(intent.query)
+      if (match.status === 'exact' && match.file) {
+        await processDriveFileForTask(match.file, intent.task || 'summarize', rawText, idx)
+        return
+      }
+      if (match.status === 'ambiguous' && match.candidates.length) {
+        const verb = intent.task === 'quiz' ? 'create a quiz from' : (intent.task === 'summarize' ? 'summarize' : 'read')
+        const clarifyText = `I found ${match.candidates.length} similar files matching "${intent.query}" in your Google Drive. Which one would you like me to ${verb}?`
+        messages.value[idx].streaming = false
+        messages.value[idx].text = clarifyText
+        messages.value[idx].meta = `Google Drive • ${match.candidates.length} Similar Matches`
+        messages.value[idx].driveFiles = match.candidates
+        messages.value[idx].driveTask = intent.task || 'summarize'
+        messages.value[idx].drivePrompt = rawText
+        chatHistory.push({ role: 'Assistant', text: clarifyText })
+        persistCurrentChat()
+        scrollToBottom()
+        return
+      }
       messages.value[idx].streaming = false
-      messages.value[idx].text = intent.query
-        ? `I couldn't find any files matching "${intent.query}" in your Google Drive.`
-        : 'No readable files were found in your Google Drive.'
+      messages.value[idx].text = `I couldn't find a file matching "${intent.query}" in your Google Drive (${driveSession.value?.email}). You can browse your Drive manually below or double-check the document name.`
+      messages.value[idx].meta = 'Google Drive • No Match'
       messages.value[idx].driveAction = 'browse'
       scrollToBottom()
       return
     }
 
-    if (intent.action === 'read') {
-      const target = files.find((f) => f.readable) || files[0]
-      messages.value[idx].text = `Reading "${target.name}" (${target.kindLabel}) from Google Drive...`
-      const parsed = await readDriveFile(target)
-      const summary = summarizeAttachments([parsed])
+    // Explicit "List my Google Drive files" (no specific filename requested)
+    const files = await listDriveFiles({ query: '', pageSize: 12 })
+    if (!files.length) {
       messages.value[idx].streaming = false
-      messages.value[idx].text = summary
-      messages.value[idx].meta = `Google Drive • Read ${target.kindLabel}`
-      messages.value[idx].driveSavedUrl = target.webViewLink
-      messages.value[idx].driveSavedName = target.name
-      chatHistory.push({ role: 'Assistant', text: summary })
-      persistCurrentChat()
+      messages.value[idx].text = 'No readable files were found in your Google Drive.'
+      messages.value[idx].driveAction = 'browse'
       scrollToBottom()
       return
     }
-
-    // List or Search results
     const lines = files.map((f, i) => `${i + 1}. ${f.name} [${f.kindLabel}]`)
-    const header = intent.query
-      ? `Found ${files.length} file${files.length === 1 ? '' : 's'} matching "${intent.query}" in Google Drive (${driveSession.value?.email}):`
-      : `Here are your ${files.length} most recent Google Drive files (${driveSession.value?.email}):`
-    const fullReply = `${header}\n\n${lines.join('\n')}\n\nClick "Browse Google Drive" below (or use + -> Import from Google Drive) to attach any file for Q&A, summaries, or quizzes.`
+    const fullReply = `Here are your ${files.length} most recent Google Drive files (${driveSession.value?.email}):\n\n${lines.join('\n')}\n\nAsk me to summarize or quiz you on any file by name, or click one below to attach it.`
     messages.value[idx].streaming = false
     messages.value[idx].text = fullReply
     messages.value[idx].driveFiles = files.slice(0, 8)
@@ -2160,7 +2274,7 @@ onUnmounted(() => {
                   </svg>
                 </span>
                 <span class="perm-copy">
-                  <strong>Google Drive — Read <span class="perm-tag">Drive</span></strong>
+                  <strong><img :src="gdriveLogo" alt="" class="gdrive-svg-ico sm" /> Google Drive — Read</strong>
                   <small>Allow reading files from your connected Drive</small>
                 </span>
               </button>
@@ -2179,7 +2293,7 @@ onUnmounted(() => {
                   </svg>
                 </span>
                 <span class="perm-copy">
-                  <strong>Google Drive — Write <span class="perm-tag">Drive</span></strong>
+                  <strong><img :src="gdriveLogo" alt="" class="gdrive-svg-ico sm" /> Google Drive — Write</strong>
                   <small>Allow saving docs &amp; exports to Drive (enables Read)</small>
                 </span>
               </button>
@@ -2188,7 +2302,7 @@ onUnmounted(() => {
               <div class="gdrive-card" :class="{ connected: driveConnected }">
                 <div v-if="driveConnected" class="gdrive-connected-row">
                   <div class="gdrive-acct">
-                    <span class="gdrive-dot"></span>
+                    <img :src="gdriveLogo" alt="Google Drive" class="gdrive-svg-ico md" />
                     <div>
                       <strong>{{ driveSession.email }}</strong>
                       <small>{{ driveHasWrite ? 'Read & Write authorized' : 'Read-only authorized' }}</small>
@@ -2207,10 +2321,7 @@ onUnmounted(() => {
                     :disabled="driveConnecting"
                     @click="connectDriveAction(permGDriveWrite)"
                   >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M12 2L2 19h20L12 2z"/>
-                      <path d="M7.5 14h9"/>
-                    </svg>
+                    <img :src="gdriveLogo" alt="" class="gdrive-svg-ico btn" />
                     <span>{{ driveConnecting ? 'Connecting to Google...' : 'Connect Google Drive' }}</span>
                   </button>
                   <button type="button" class="gdrive-cfg-link" @click="showDriveClientConfig = !showDriveClientConfig">
@@ -2307,12 +2418,12 @@ onUnmounted(() => {
                       :key="df.id"
                       type="button"
                       class="drive-chat-chip"
-                      :title="'Attach ' + df.name"
-                      @click="attachDriveFile(df)"
+                      :title="msg.driveTask ? ('Select ' + df.name) : ('Attach ' + df.name)"
+                      @click="selectDriveChip(msg, df)"
                     >
-                      <span class="drive-chip-badge">{{ df.badge }}</span>
+                      <span class="drive-chip-badge" :class="'b-' + (df.badge || 'drive').toLowerCase()">{{ df.badge }}</span>
                       <span class="drive-chip-name">{{ df.name }}</span>
-                      <span class="drive-chip-plus">+ Attach</span>
+                      <span class="drive-chip-plus">{{ msg.driveTask ? 'Select →' : '+ Attach' }}</span>
                     </button>
                   </div>
 
@@ -2435,7 +2546,7 @@ onUnmounted(() => {
                 </button>
                 <button type="button" class="upload-opt" @click="openDrivePicker">
                   <span class="upload-ico drive">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 19h20L12 2z"/><path d="M7.5 14h9"/></svg>
+                    <img :src="gdriveLogo" alt="Google Drive" class="gdrive-svg-ico menu" />
                   </span>
                   <span class="upload-info">
                     <strong>Import from Google Drive</strong>
@@ -2788,9 +2899,12 @@ onUnmounted(() => {
     <div v-if="showDrivePicker" class="drive-modal-backdrop" @click="showDrivePicker = false">
       <div class="drive-modal" role="dialog" aria-modal="true" aria-label="Import from Google Drive" @click.stop>
         <div class="drive-modal-head">
-          <div>
-            <strong>Import from Google Drive</strong>
-            <small>{{ driveSession?.email || 'Connected Account' }} • Docs, Sheets, Slides, PDFs &amp; code</small>
+          <div class="drive-modal-title-wrap">
+            <img :src="gdriveLogo" alt="Google Drive" class="gdrive-svg-ico lg" />
+            <div>
+              <strong>Import from Google Drive</strong>
+              <small>{{ driveSession?.email || 'Connected Account' }} • Docs, Sheets, Slides, PDFs &amp; code</small>
+            </div>
           </div>
           <button type="button" class="drive-modal-x" title="Close" @click="showDrivePicker = false">×</button>
         </div>
@@ -5119,8 +5233,25 @@ onUnmounted(() => {
 }
 
 .upload-ico.drive {
-  background: rgba(41, 182, 224, 0.16);
+  background: rgba(255, 255, 255, 0.08);
   color: #38bdf8;
+}
+
+.gdrive-svg-ico {
+  display: inline-block;
+  flex-shrink: 0;
+  object-fit: contain;
+}
+.gdrive-svg-ico.sm { width: 15px; height: 15px; }
+.gdrive-svg-ico.btn { width: 17px; height: 17px; }
+.gdrive-svg-ico.menu { width: 18px; height: 18px; }
+.gdrive-svg-ico.md { width: 20px; height: 20px; }
+.gdrive-svg-ico.lg { width: 24px; height: 24px; }
+
+.drive-modal-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 
 .drive-chat-files {

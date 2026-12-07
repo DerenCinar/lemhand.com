@@ -298,12 +298,12 @@ function escapeDriveQuery(str) {
   return String(str || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 
-export async function listDriveFiles({ query = "", pageSize = 20 } = {}) {
+export async function listDriveFiles({ query = "", nameOnly = false, pageSize = 20 } = {}) {
   const clauses = ["trashed = false", `mimeType != '${MIME_GFOLDER}'`];
   const cleanQ = String(query || "").trim();
   if (cleanQ) {
     const esc = escapeDriveQuery(cleanQ);
-    clauses.push(`(name contains '${esc}' or fullText contains '${esc}')`);
+    clauses.push(nameOnly ? `name contains '${esc}'` : `(name contains '${esc}' or fullText contains '${esc}')`);
   }
   const params = new URLSearchParams({
     q: clauses.join(" and "),
@@ -329,6 +329,129 @@ export async function listDriveFiles({ query = "", pageSize = 20 } = {}) {
       readable: meta.readable,
     };
   });
+}
+
+function normalizeMatchText(str) {
+  return String(str || "")
+    .toLowerCase()
+    .replace(/\.[a-z0-9]{1,5}$/i, "")
+    .replace(/[_\-./]+/g, " ")
+    .replace(/[^a-z0-9\u00c0-\u024f\s]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function scoreDriveFileMatch(file, rawQuery) {
+  const qNorm = normalizeMatchText(rawQuery);
+  const fNorm = normalizeMatchText(file?.name || "");
+  if (!qNorm || !fNorm) return 0;
+
+  if (fNorm === qNorm) return 100;
+  if (fNorm.startsWith(qNorm + " ") || fNorm.startsWith(qNorm)) return 90;
+  if (fNorm.includes(` ${qNorm} `) || fNorm.endsWith(` ${qNorm}`)) return 86;
+  if (fNorm.includes(qNorm)) return 82;
+
+  const qTokens = qNorm.split(" ").filter((w) => w.length >= 2);
+  const fTokens = fNorm.split(" ").filter((w) => w.length >= 2);
+  if (!qTokens.length) return 0;
+
+  let exactHits = 0;
+  let partialHits = 0;
+  for (const qt of qTokens) {
+    if (fTokens.includes(qt)) {
+      exactHits++;
+    } else if (fTokens.some((ft) => ft.includes(qt) || (ft.length >= 3 && qt.includes(ft)))) {
+      partialHits++;
+    }
+  }
+
+  if (exactHits === qTokens.length) {
+    const coverage = qTokens.length / Math.max(1, fTokens.length);
+    return Math.round(72 + Math.min(14, coverage * 14));
+  }
+  if (exactHits + partialHits === qTokens.length) {
+    return 66;
+  }
+  if (exactHits > 0 || partialHits > 0) {
+    const ratio = (exactHits + partialHits * 0.6) / qTokens.length;
+    return Math.round(32 + ratio * 30);
+  }
+  return 0;
+}
+
+export async function findDriveMatches(rawQuery) {
+  const query = String(rawQuery || "").trim();
+  if (!query) return { status: "none", file: null, candidates: [] };
+
+  const byId = new Map();
+  const addBatch = (arr, viaFullText = false) => {
+    for (const f of arr || []) {
+      const prev = byId.get(f.id);
+      const nameScore = scoreDriveFileMatch(f, query);
+      const score = nameScore > 0 ? nameScore : (viaFullText ? 28 : 0);
+      if (!prev || score > prev.matchScore) {
+        byId.set(f.id, { ...f, matchScore: score });
+      }
+    }
+  };
+
+  // Pass 1: Direct filename match in Drive API
+  const pass1 = await listDriveFiles({ query, nameOnly: true, pageSize: 15 });
+  addBatch(pass1, false);
+
+  // Pass 2: If no exact/strong name match yet, run fullText + token fallback + recent local fuzzy scan
+  const bestSoFar = Math.max(0, ...[...byId.values()].map((f) => f.matchScore));
+  if (bestSoFar < 82) {
+    const words = normalizeMatchText(query).split(" ").filter((w) => w.length >= 3);
+    const promises = [
+      listDriveFiles({ query, nameOnly: false, pageSize: 15 }).catch(() => []),
+      listDriveFiles({ query: "", pageSize: 40 }).catch(() => []),
+    ];
+    if (words.length >= 2) {
+      // Search longest keyword in name in case Drive missed punctuation/underscores
+      const keyWord = [...words].sort((a, b) => b.length - a.length)[0];
+      promises.push(listDriveFiles({ query: keyWord, nameOnly: true, pageSize: 15 }).catch(() => []));
+    }
+    const [fullTextRes, recentRes, kwRes] = await Promise.all(promises);
+    addBatch(fullTextRes, true);
+    addBatch(recentRes, false);
+    if (kwRes) addBatch(kwRes, false);
+  }
+
+  const ranked = [...byId.values()]
+    .filter((f) => f.matchScore >= 28)
+    .sort((a, b) => {
+      if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
+      if (a.readable !== b.readable) return a.readable ? -1 : 1;
+      return String(b.modifiedTime || "").localeCompare(String(a.modifiedTime || ""));
+    });
+
+  if (!ranked.length) {
+    return { status: "none", file: null, candidates: [] };
+  }
+
+  const readableRanked = ranked.filter((f) => f.readable);
+  const pool = readableRanked.length ? readableRanked : ranked;
+  const top = pool[0];
+  const second = pool[1] || null;
+
+  // Confident single winner -> auto-open & process without nagging the user!
+  if (
+    pool.length === 1 ||
+    (top.matchScore >= 90 && (!second || second.matchScore < top.matchScore - 4)) ||
+    (top.matchScore >= 80 && (!second || top.matchScore - second.matchScore >= 12)) ||
+    (top.matchScore >= 65 && (!second || top.matchScore - second.matchScore >= 18))
+  ) {
+    return { status: "exact", file: top, candidates: pool.slice(0, 6) };
+  }
+
+  // Multiple genuinely similar files -> ask user ONLY about these matching candidates!
+  const closeMatches = pool.filter((f) => f.matchScore >= Math.max(35, top.matchScore - 18)).slice(0, 6);
+  return {
+    status: "ambiguous",
+    file: null,
+    candidates: closeMatches.length >= 2 ? closeMatches : pool.slice(0, 5),
+  };
 }
 
 export async function readDriveFile(file) {
@@ -441,56 +564,122 @@ export async function saveToDrive({ name, content, mimeType = "text/plain", conv
   };
 }
 
+function cleanExtractedFileName(raw) {
+  return String(raw || "")
+    .replace(/^["'“‘`]+|["'”’`]+$/g, "")
+    .replace(/\s+(?:and|then|to|so\s+you\s+can)\s+(?:summarize|summary|read|explain|analyze|review|tell|quiz|make|create|answer|check|extract|open|show|give|find|fasse|erkläre)\b[\s\S]*$/i, "")
+    .replace(/\s+(?:from|in|on|inside|aus)\s+(?:my\s+)?(?:google\s+drive|gdrive|drive)\b[\s\S]*$/i, "")
+    .replace(/^(?:a|an|the|my)\s+(?:google\s+)?(?:doc(?:ument)?|file|pdf|sheet|spreadsheet|slide(?:s)?|presentation|notes?)\s+(?:called|named|titled|about|namens)\s+/i, "")
+    .replace(/^(?:a|an|the|my)\s+(?:google\s+)?(?:doc(?:ument)?|file|pdf|sheet|spreadsheet|notes?)\s+/i, "")
+    .replace(/[?.!,;:]+$/g, "")
+    .trim();
+}
+
+function detectDriveSubTask(low) {
+  if (/\b(quiz|test\s+me|flashcard|practice\s+questions?)\b/i.test(low)) return "quiz";
+  if (/\b(summarize|summary|tldr|tl;dr|key\s+points?|overview|fasse|zusammenfass)\b/i.test(low)) return "summarize";
+  if (/\b(what\s+does|what\s+is\s+in|how\s+much|how\s+many|tell\s+me|explain|analyze|review|feedback|check\s+if|answer|find\s+out|who|when|where|why)\b/i.test(low)) {
+    return "question";
+  }
+  return "read";
+}
+
 // Natural-language Google Drive intent detector for LemAI chat
 export function detectDriveIntent(rawText) {
   const t = String(rawText || "").trim();
   if (!t) return null;
   const low = t.toLowerCase();
 
-  // Must mention Google Drive or Google Doc explicitly
-  if (!/\b(google\s+drive|gdrive|my\s+drive|google\s+doc(?:s|ument)?)\b/i.test(low)) {
+  // Must mention Google Drive or Google Doc/Sheet/Slides explicitly
+  if (!/\b(google\s+drive|gdrive|my\s+drive|google\s+(?:doc(?:s|ument)?|sheet(?:s)?|slide(?:s)?))\b/i.test(low)) {
     return null;
   }
 
-  // Write / Save / Create Google Doc intent
-  if (/\b(save|upload|export|write|create|put|store|speicher|erstell)\b/i.test(low)) {
+  // 1. Write / Save / Export / Create Google Doc intent (exclude "create a quiz from my Google Drive")
+  const isQuizReq = /\b(quiz|flashcard|test\s+me)\b/i.test(low);
+  const isSaveAction =
+    !isQuizReq &&
+    (
+      /\b(save|upload|export|store|put|speicher)\b[\s\S]*\b(google\s+drive|gdrive|my\s+drive|google\s+doc)/i.test(low) ||
+      /\b(create|make|write|new|erstell)\s+(?:a\s+|an\s+|new\s+)?(?:google\s+doc(?:ument)?|file\s+(?:in|on|to)\s+(?:my\s+)?(?:google\s+drive|drive))/i.test(low)
+    );
+  if (isSaveAction) {
     const titleM =
       t.match(/(?:called|named|titled|as|namens)\s+["'“]?([^"'”\n.,;!?]{2,80})["'”]?/i) ||
       t.match(/["“]([^"”]{2,80})["”]/);
     const bodyM = t.match(/\b(?:with(?:\s+the\s+content|\s+text)?|saying|containing|about)\s*[:\-]?\s*([\s\S]+)$/i);
     return {
       action: "write",
+      task: "write",
       title: titleM ? titleM[1].trim() : "",
       content: bodyM ? bodyM[1].trim() : "",
       asGoogleDoc: /\bgoogle\s+doc/i.test(low) || !/\.(txt|md|html|csv|json)\b/i.test(low),
     };
   }
 
-  // Read / Summarize / Analyze specific file from Google Drive
-  const readM = t.match(
-    /\b(?:read|open|summarize|summary\s+of|analyze|explain|check|get|fetch|pull|lies|fasse|öffne)\s+(?:the\s+)?(?:file|doc|document|pdf|sheet|spreadsheet|notes?)?\s*["'“]?([^"'”\n?]{2,70}?)["'”]?\s+(?:from|in|on|aus)\s+(?:my\s+)?(?:google\s+drive|gdrive|drive)\b/i
+  const task = detectDriveSubTask(low);
+
+  // 2. Explicit "called / named / titled <X>" anywhere in the prompt (handles:
+  //    "Check my Google Drive for a document called 'Math Notes' and summarize it")
+  const namedQuotedM = t.match(/\b(?:called|named|titled|namens)\s+["'“‘`]([^"'”’`\n]{1,90})["'”’`]/i);
+  if (namedQuotedM) {
+    const q = namedQuotedM[1].trim();
+    if (q) return { action: "read", task, query: q };
+  }
+
+  const namedUnquotedM = t.match(
+    /\b(?:called|named|titled|namens)\s+([^,\n?!]+?)(?=\s+(?:and|then|to|from|in|on|inside|and\s+summarize)\b|[?!.,]|$)/i
   );
-  if (readM) {
-    const target = readM[1].replace(/\b(my|the|a|an)\b/gi, "").trim();
-    if (target && !/^(files?|docs?|documents?|folder|everything)$/i.test(target)) {
-      return {
-        action: "read",
-        query: target,
-        wantsSummary: /\b(summarize|summary|fasse|zusammenfass)\b/i.test(low),
-      };
+  if (namedUnquotedM) {
+    const q = cleanExtractedFileName(namedUnquotedM[1]);
+    if (q) return { action: "read", task, query: q };
+  }
+
+  // 3. Any quoted filename in a Drive prompt: e.g. `Summarize "Biology Study Guide" in my Google Drive`
+  const anyQuotedM = t.match(/["“]([^"”\n]{2,90})["”]/) || t.match(/(?:^|\s)'([^'\n]{2,90})'(?=\s|$|[.,?!])/);
+  if (anyQuotedM) {
+    const q = anyQuotedM[1].trim();
+    if (q && !/^(google\s+drive|my\s+drive)$/i.test(q)) {
+      return { action: "read", task, query: q };
     }
   }
 
-  // Search Google Drive for <query>
-  const searchM = t.match(/\b(?:search|find|look\s+(?:for|up)|suche?)\s+(?:my\s+)?(?:google\s+drive|gdrive|drive)\s+(?:for|nach)\s+["'“]?([^"'”\n?]{2,70})["'”]?/i)
-    || t.match(/\b(?:search|find|look\s+for|suche?)\s+["'“]?([^"'”\n?]{2,70})["'”]?\s+(?:in|on|from)\s+(?:my\s+)?(?:google\s+drive|gdrive|drive)\b/i);
-  if (searchM) {
-    return { action: "search", query: searchM[1].trim() };
+  // 4. "Check / Search / Look in my Google Drive for <X>"
+  const forTargetM = t.match(
+    /\b(?:check|search|find|look(?:\s+in|\s+through)?|scan|suche?)\s+(?:in\s+|through\s+)?(?:my\s+)?(?:google\s+drive|gdrive|drive)\s+(?:for|nach|about)\s+([^\n?!]+)/i
+  );
+  if (forTargetM) {
+    const q = cleanExtractedFileName(forTargetM[1]);
+    if (q && !/^(files?|docs?|documents?|anything|everything|recent)$/i.test(q)) {
+      return { action: "read", task, query: q };
+    }
   }
 
-  // List / Browse Google Drive files (skip pure capability question "can you check..." only when handled separately)
-  if (/\b(list|show|browse|what(?:'s|\s+is|\s+are)|see|view|check|recent|latest|zeig|liste)\b/i.test(low)) {
-    return { action: "list", query: "", isCapabilityQuestion: /^(?:can|could|are|do)\s+you\b/i.test(low) };
+  // 5. "<Verb> <X> from/in/on my Google Drive"
+  const readFromM = t.match(
+    /\b(?:read|open|summarize|summary\s+of|analyze|explain|check|get|fetch|pull|find|search(?:\s+for)?|review|quiz(?:\s+me)?\s+(?:on|from)|create\s+a\s+quiz\s+(?:on|from)|lies|fasse|öffne)\s+([^\n?!]{2,90}?)\s+(?:from|in|on|inside|aus)\s+(?:my\s+)?(?:google\s+drive|gdrive|drive)\b/i
+  );
+  if (readFromM) {
+    const q = cleanExtractedFileName(readFromM[1]);
+    if (q && !/^(files?|docs?|documents?|folder|everything|it|this|that|my\s+files?)$/i.test(q)) {
+      return { action: "read", task, query: q };
+    }
+  }
+
+  // 6. "my Google Doc/Sheet/Slides <Name>" (e.g. "summarize my Google Doc Biology Notes")
+  const gdocNameM = t.match(
+    /\bgoogle\s+(?:doc(?:ument)?|sheet|spreadsheet|slide(?:s)?)\s+(?:about\s+|on\s+)?([^\n?!]{2,70})/i
+  );
+  if (gdocNameM) {
+    const q = cleanExtractedFileName(gdocNameM[1]);
+    if (q && !/^(and|or|to|from|in|on|for|say|says|about)$/i.test(q)) {
+      return { action: "read", task, query: q };
+    }
+  }
+
+  // 7. Generic List / Browse Google Drive files (only when no specific file was named)
+  if (/\b(list|show|browse|what(?:'s|\s+is|\s+are)|see|view|check|recent|latest|zeig|liste|files?)\b/i.test(low)) {
+    return { action: "list", task: "list", query: "", isCapabilityQuestion: /^(?:can|could|are|do)\s+you\b/i.test(low) };
   }
 
   return null;
