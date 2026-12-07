@@ -21,6 +21,19 @@ import {
   resolveSecureLoadConfig,
 } from '../lemai/vault_client.js'
 import { analyzeCanvasRequest, applyCanvasPostGuard, enrichCanvasSpecWithFacts } from '../lemai/canvas_helper.js'
+import {
+  connectGoogleDrive,
+  detectDriveIntent,
+  disconnectGoogleDrive,
+  formatDriveError,
+  getSavedGoogleClientId,
+  hasWriteScope,
+  listDriveFiles,
+  loadDriveSession,
+  readDriveFile,
+  saveToDrive,
+  setSavedGoogleClientId,
+} from '../lemai/gdrive.js'
 
 const THINKING_PRESETS = {
   low: { label: 'Low', temperature: 0.35, topK: 40, topP: 0.9, repetitionPenalty: 1.15, maxTokens: 90, rag: false, ragChars: 280 },
@@ -226,6 +239,333 @@ const enabledPermCount = computed(() => {
     permGDriveWrite.value,
   ].filter(Boolean).length
 })
+
+// Real Google Drive OAuth2 & File Browser state
+const driveSession = ref(loadDriveSession())
+const driveConnecting = ref(false)
+const driveError = ref('')
+const driveSaving = ref(false)
+const showDrivePicker = ref(false)
+const driveFiles = ref([])
+const driveSearchQuery = ref('')
+const driveLoadingFiles = ref(false)
+const driveAttachingId = ref('')
+const showDriveClientConfig = ref(false)
+const customGoogleClientId = ref(getSavedGoogleClientId())
+
+const driveConnected = computed(() => Boolean(driveSession.value?.accessToken))
+const driveHasWrite = computed(() => hasWriteScope(driveSession.value))
+
+function saveGoogleClientIdSetting() {
+  setSavedGoogleClientId(customGoogleClientId.value)
+  driveError.value = ''
+  showDriveClientConfig.value = false
+}
+
+async function connectDriveAction(requireWrite = null) {
+  const wantWrite = requireWrite !== null ? Boolean(requireWrite) : Boolean(permGDriveWrite.value)
+  driveConnecting.value = true
+  driveError.value = ''
+  try {
+    const sess = await connectGoogleDrive({
+      write: wantWrite,
+      customClientId: customGoogleClientId.value || null,
+    })
+    driveSession.value = sess
+    permGDriveRead.value = true
+    if (wantWrite) permGDriveWrite.value = true
+    savePermissions()
+    footStatus.value = `Connected Google Drive (${sess.email}) • ${wantWrite ? 'Read & Write' : 'Read-only'}`
+    return sess
+  } catch (err) {
+    driveError.value = formatDriveError(err)
+    return null
+  } finally {
+    driveConnecting.value = false
+  }
+}
+
+async function disconnectDriveAction() {
+  await disconnectGoogleDrive()
+  driveSession.value = null
+  driveFiles.value = []
+  showDrivePicker.value = false
+  driveError.value = ''
+  footStatus.value = 'Disconnected Google Drive.'
+}
+
+async function refreshDriveFiles(query = null) {
+  const q = query !== null ? query : driveSearchQuery.value
+  driveLoadingFiles.value = true
+  driveError.value = ''
+  try {
+    driveFiles.value = await listDriveFiles({ query: q, pageSize: 25 })
+  } catch (err) {
+    driveError.value = formatDriveError(err)
+    driveSession.value = loadDriveSession()
+  } finally {
+    driveLoadingFiles.value = false
+  }
+}
+
+async function openDrivePicker() {
+  showPlusMenu.value = false
+  showPermissionsMenu.value = false
+  driveError.value = ''
+  if (!permGDriveRead.value) {
+    permGDriveRead.value = true
+    savePermissions()
+  }
+  if (!driveConnected.value) {
+    const sess = await connectDriveAction(permGDriveWrite.value)
+    if (!sess) {
+      showPermissionsMenu.value = true
+      return
+    }
+  }
+  showDrivePicker.value = true
+  await refreshDriveFiles()
+}
+
+async function attachDriveFile(file) {
+  if (!file || driveAttachingId.value) return
+  driveAttachingId.value = file.id
+  driveError.value = ''
+  try {
+    const parsed = await readDriveFile(file)
+    const kb = Math.max(1, Math.round((parsed.size || parsed.content.length) / 1024))
+    parsed.sizeLabel = kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`
+    attachments.value.push(parsed)
+    showDrivePicker.value = false
+    nextTick(() => inputRef.value?.focus())
+  } catch (err) {
+    driveError.value = formatDriveError(err)
+  } finally {
+    driveAttachingId.value = ''
+  }
+}
+
+async function saveContentToDriveAction({ name, content, mimeType = 'text/plain', convertToGoogleDoc = false }) {
+  if (!content || !String(content).trim()) return null
+  if (!permGDriveWrite.value) {
+    permGDriveRead.value = true
+    permGDriveWrite.value = true
+    savePermissions()
+  }
+  if (!driveConnected.value || !driveHasWrite.value) {
+    const sess = await connectDriveAction(true)
+    if (!sess) {
+      showPermissionsMenu.value = true
+      return null
+    }
+  }
+  driveSaving.value = true
+  driveError.value = ''
+  try {
+    const saved = await saveToDrive({ name, content, mimeType, convertToGoogleDoc })
+    footStatus.value = `Saved "${saved.name}" to Google Drive!`
+    return saved
+  } catch (err) {
+    driveError.value = formatDriveError(err)
+    showPermissionsMenu.value = true
+    return null
+  } finally {
+    driveSaving.value = false
+  }
+}
+
+async function saveMessageToDrive(msg) {
+  if (!msg?.text) return
+  const title = `LemAI Note - ${new Date().toISOString().slice(0, 10)}`
+  const saved = await saveContentToDriveAction({
+    name: title,
+    content: msg.text,
+    convertToGoogleDoc: true,
+  })
+  if (saved) {
+    msg.driveSavedUrl = saved.webViewLink
+    msg.driveSavedName = saved.name
+  }
+}
+
+async function saveWriterToDrive() {
+  if (!writerDoc.value.trim()) return
+  const firstHeading = (writerDoc.value.match(/^#\s+(.+)$/m) || [])[1]
+  const name = (firstHeading || `LemAI ${writerFormat.value} ${new Date().toISOString().slice(0, 10)}`).slice(0, 72)
+  const saved = await saveContentToDriveAction({
+    name,
+    content: writerDoc.value,
+    convertToGoogleDoc: true,
+  })
+  if (saved) {
+    messages.value.push({
+      id: ++reqCounter,
+      role: 'assistant',
+      text: `Saved "${saved.name}" to your Google Drive as a Google Doc!`,
+      meta: 'Google Drive • Saved Google Doc',
+      driveSavedUrl: saved.webViewLink,
+      driveSavedName: saved.name,
+      streaming: false,
+      copied: false,
+    })
+    scrollToBottom()
+  }
+}
+
+async function saveCanvasToDrive() {
+  if (!canvasHtml.value.trim()) return
+  const slug = (canvasTitle.value || 'lemai-canvas').replace(/[^a-z0-9-_ ]+/gi, '').trim() || 'lemai-canvas'
+  const saved = await saveContentToDriveAction({
+    name: `${slug}.html`,
+    content: canvasHtml.value,
+    mimeType: 'text/html',
+    convertToGoogleDoc: false,
+  })
+  if (saved) {
+    messages.value.push({
+      id: ++reqCounter,
+      role: 'assistant',
+      text: `Saved "${saved.name}" to your Google Drive!`,
+      meta: 'Google Drive • Saved HTML',
+      driveSavedUrl: saved.webViewLink,
+      driveSavedName: saved.name,
+      streaming: false,
+      copied: false,
+    })
+    scrollToBottom()
+  }
+}
+
+async function handleDriveChatCommand(intent, rawText) {
+  // 1. Write / Save to Google Drive
+  if (intent.action === 'write') {
+    if (!permGDriveWrite.value) {
+      const txt = 'Google Drive Write access is currently disabled in Permissions. Open Permissions in the top-right corner, enable Google Drive — Write, and connect your Google account.'
+      messages.value.push({ id: ++reqCounter, role: 'assistant', text: txt, meta: 'Google Drive • Permission Required', driveAction: 'connect-write', streaming: false, copied: false })
+      chatHistory.push({ role: 'Assistant', text: txt })
+      persistCurrentChat()
+      scrollToBottom()
+      return
+    }
+    if (!driveConnected.value || !driveHasWrite.value) {
+      const txt = 'Connect your Google Drive account with Write access first to save files or create Google Docs.'
+      messages.value.push({ id: ++reqCounter, role: 'assistant', text: txt, meta: 'Google Drive • Sign-In Required', driveAction: 'connect-write', streaming: false, copied: false })
+      chatHistory.push({ role: 'Assistant', text: txt })
+      persistCurrentChat()
+      scrollToBottom()
+      return
+    }
+    const lastBot = [...messages.value].reverse().find((m) => m.role === 'assistant' && m.text && !m.driveAction)
+    const bodyContent = intent.content || writerDoc.value.trim() || lastBot?.text || rawText
+    const docName = intent.title || `LemAI Document ${new Date().toISOString().slice(0, 10)}`
+    const idx = messages.value.push({
+      id: ++reqCounter,
+      role: 'assistant',
+      text: `Saving "${docName}" to Google Drive...`,
+      meta: 'Google Drive • Writing',
+      streaming: true,
+      copied: false,
+    }) - 1
+    scrollToBottom()
+    try {
+      const saved = await saveToDrive({
+        name: docName,
+        content: bodyContent,
+        mimeType: intent.asGoogleDoc ? 'text/html' : 'text/plain',
+        convertToGoogleDoc: intent.asGoogleDoc,
+      })
+      messages.value[idx].streaming = false
+      messages.value[idx].text = `Saved "${saved.name}" to your Google Drive (${driveSession.value?.email || 'connected account'})!`
+      messages.value[idx].meta = 'Google Drive • Saved'
+      messages.value[idx].driveSavedUrl = saved.webViewLink
+      messages.value[idx].driveSavedName = saved.name
+      chatHistory.push({ role: 'Assistant', text: messages.value[idx].text })
+      persistCurrentChat()
+    } catch (err) {
+      messages.value[idx].streaming = false
+      messages.value[idx].text = formatDriveError(err)
+      messages.value[idx].meta = 'Google Drive • Error'
+    }
+    scrollToBottom()
+    return
+  }
+
+  // 2. Read / List / Search Google Drive
+  if (!permGDriveRead.value) {
+    const txt = 'Google Drive Read access is currently turned off. Open Permissions in the top-right corner, check Google Drive — Read, and click Connect Google Drive to let me browse and read your files.'
+    messages.value.push({ id: ++reqCounter, role: 'assistant', text: txt, meta: 'Google Drive • Permission Required', driveAction: 'connect-read', streaming: false, copied: false })
+    chatHistory.push({ role: 'Assistant', text: txt })
+    persistCurrentChat()
+    scrollToBottom()
+    return
+  }
+  if (!driveConnected.value) {
+    const txt = 'Google Drive Read is enabled, and you can connect your Google account in one click below to let me list, read, summarize, or quiz you on your Drive files!'
+    messages.value.push({ id: ++reqCounter, role: 'assistant', text: txt, meta: 'Google Drive • Connect Account', driveAction: 'connect-read', streaming: false, copied: false })
+    chatHistory.push({ role: 'Assistant', text: txt })
+    persistCurrentChat()
+    scrollToBottom()
+    return
+  }
+
+  const idx = messages.value.push({
+    id: ++reqCounter,
+    role: 'assistant',
+    text: intent.query ? `Searching Google Drive for "${intent.query}"...` : 'Fetching your recent Google Drive files...',
+    meta: `Google Drive • ${driveSession.value?.email || 'Connected'}`,
+    streaming: true,
+    copied: false,
+  }) - 1
+  scrollToBottom()
+
+  try {
+    const files = await listDriveFiles({ query: intent.query || '', pageSize: intent.action === 'read' ? 6 : 12 })
+    if (!files.length) {
+      messages.value[idx].streaming = false
+      messages.value[idx].text = intent.query
+        ? `I couldn't find any files matching "${intent.query}" in your Google Drive.`
+        : 'No readable files were found in your Google Drive.'
+      messages.value[idx].driveAction = 'browse'
+      scrollToBottom()
+      return
+    }
+
+    if (intent.action === 'read') {
+      const target = files.find((f) => f.readable) || files[0]
+      messages.value[idx].text = `Reading "${target.name}" (${target.kindLabel}) from Google Drive...`
+      const parsed = await readDriveFile(target)
+      const summary = summarizeAttachments([parsed])
+      messages.value[idx].streaming = false
+      messages.value[idx].text = summary
+      messages.value[idx].meta = `Google Drive • Read ${target.kindLabel}`
+      messages.value[idx].driveSavedUrl = target.webViewLink
+      messages.value[idx].driveSavedName = target.name
+      chatHistory.push({ role: 'Assistant', text: summary })
+      persistCurrentChat()
+      scrollToBottom()
+      return
+    }
+
+    // List or Search results
+    const lines = files.map((f, i) => `${i + 1}. ${f.name} [${f.kindLabel}]`)
+    const header = intent.query
+      ? `Found ${files.length} file${files.length === 1 ? '' : 's'} matching "${intent.query}" in Google Drive (${driveSession.value?.email}):`
+      : `Here are your ${files.length} most recent Google Drive files (${driveSession.value?.email}):`
+    const fullReply = `${header}\n\n${lines.join('\n')}\n\nClick "Browse Google Drive" below (or use + -> Import from Google Drive) to attach any file for Q&A, summaries, or quizzes.`
+    messages.value[idx].streaming = false
+    messages.value[idx].text = fullReply
+    messages.value[idx].driveFiles = files.slice(0, 8)
+    messages.value[idx].driveAction = 'browse'
+    chatHistory.push({ role: 'Assistant', text: fullReply })
+    persistCurrentChat()
+  } catch (err) {
+    messages.value[idx].streaming = false
+    messages.value[idx].text = formatDriveError(err)
+    messages.value[idx].meta = 'Google Drive • Error'
+    driveSession.value = loadDriveSession()
+  }
+  scrollToBottom()
+}
 
 // Chat state
 const inputText = ref('')
@@ -989,9 +1329,10 @@ async function sendMessage(overrideText = null) {
   }
 
   const autoQuizSpec = !modeForTurn ? detectQuizRequest(rawText, turnAttachments.length > 0) : null
+  const driveIntent = !modeForTurn && !autoQuizSpec ? detectDriveIntent(rawText) : null
 
-  // Main chat needs base model ready; Canvas/Quiz/Writer/Python can launch immediately!
-  if (!modeForTurn && !autoQuizSpec && !modelReady.value) return
+  // Main chat needs base model ready; Canvas/Quiz/Writer/Python/Google Drive can launch immediately!
+  if (!modeForTurn && !autoQuizSpec && !driveIntent && !modelReady.value) return
 
   inputText.value = ''
   attachments.value = []
@@ -1016,10 +1357,16 @@ async function sendMessage(overrideText = null) {
   const myReqId = ++reqCounter
   currentReqId = myReqId
 
+  // Route 0: Real Google Drive Integration (list / search / read / summarize / save to Google Drive)
+  if (driveIntent) {
+    await handleDriveChatCommand(driveIntent, rawText)
+    return
+  }
+
   // Route 0a: Interactive Quiz Tool (/quiz, '+' -> Quiz, or "Create a quiz on ...")
   if (modeForTurn === 'quiz' || autoQuizSpec) {
     if (!permStudioTools.value) {
-      const denyText = 'Quiz Studio is currently disabled in Permissions. Open **Permissions** in the top-right corner and check **Canvas, Quiz & Writer Tools** to enable it.'
+      const denyText = 'Quiz Studio is currently disabled in Permissions. Open Permissions in the top-right corner and check Canvas, Quiz & Writer Tools to enable it.'
       messages.value.push({ id: ++reqCounter, role: 'assistant', text: denyText, meta: `${activeModel.value.name} • Permission Required`, streaming: false, copied: false })
       chatHistory.push({ role: 'Assistant', text: denyText })
       persistCurrentChat()
@@ -1051,7 +1398,7 @@ async function sendMessage(overrideText = null) {
   // Route 1: LemAI Canvas (/canvas)
   if (modeForTurn === 'canvas') {
     if (!permStudioTools.value) {
-      const denyText = 'LemAI Canvas is currently disabled in Permissions. Open **Permissions** in the top-right corner and check **Canvas, Quiz & Writer Tools** to enable it.'
+      const denyText = 'LemAI Canvas is currently disabled in Permissions. Open Permissions in the top-right corner and check Canvas, Quiz & Writer Tools to enable it.'
       messages.value.push({ id: ++reqCounter, role: 'assistant', text: denyText, meta: `${activeModel.value.name} • Permission Required`, streaming: false, copied: false })
       chatHistory.push({ role: 'Assistant', text: denyText })
       persistCurrentChat()
@@ -1067,7 +1414,7 @@ async function sendMessage(overrideText = null) {
   const autoWriteSpec = !modeForTurn && !turnAttachments.length && permStudioTools.value ? detectWritingRequest(rawText) : null
   if (modeForTurn === 'writer' || autoWriteSpec) {
     if (modeForTurn === 'writer' && !permStudioTools.value) {
-      const denyText = 'LemAI Writer is currently disabled in Permissions. Open **Permissions** in the top-right corner and check **Canvas, Quiz & Writer Tools** to enable it.'
+      const denyText = 'LemAI Writer is currently disabled in Permissions. Open Permissions in the top-right corner and check Canvas, Quiz & Writer Tools to enable it.'
       messages.value.push({ id: ++reqCounter, role: 'assistant', text: denyText, meta: `${activeModel.value.name} • Permission Required`, streaming: false, copied: false })
       chatHistory.push({ role: 'Assistant', text: denyText })
       persistCurrentChat()
@@ -1081,7 +1428,7 @@ async function sendMessage(overrideText = null) {
 
   // Route 2b: Guard explicit /python when Python Sandbox permission is turned off
   if (modeForTurn === 'python' && !knobPyTools.value) {
-    const denyText = 'Python Sandbox (`LemAI-Py`) is currently disabled in Permissions. Open **Permissions** in the top-right corner and check **Python Sandbox** to run Python code.'
+    const denyText = 'Python Sandbox (LemAI-Py) is currently disabled in Permissions. Open Permissions in the top-right corner and check Python Sandbox to run Python code.'
     messages.value.push({ id: ++reqCounter, role: 'assistant', text: denyText, meta: `${activeModel.value.name} • Permission Required`, streaming: false, copied: false })
     chatHistory.push({ role: 'Assistant', text: denyText })
     persistCurrentChat()
@@ -1836,6 +2183,51 @@ onUnmounted(() => {
                   <small>Allow saving docs &amp; exports to Drive (enables Read)</small>
                 </span>
               </button>
+
+              <!-- Live Google Drive Connection Card -->
+              <div class="gdrive-card" :class="{ connected: driveConnected }">
+                <div v-if="driveConnected" class="gdrive-connected-row">
+                  <div class="gdrive-acct">
+                    <span class="gdrive-dot"></span>
+                    <div>
+                      <strong>{{ driveSession.email }}</strong>
+                      <small>{{ driveHasWrite ? 'Read & Write authorized' : 'Read-only authorized' }}</small>
+                    </div>
+                  </div>
+                  <div class="gdrive-acct-btns">
+                    <button type="button" class="gdrive-mini-btn primary" @click="openDrivePicker">Browse</button>
+                    <button v-if="permGDriveWrite && !driveHasWrite" type="button" class="gdrive-mini-btn" :disabled="driveConnecting" @click="connectDriveAction(true)">Grant Write</button>
+                    <button type="button" class="gdrive-mini-btn danger" @click="disconnectDriveAction">Disconnect</button>
+                  </div>
+                </div>
+                <div v-else class="gdrive-connect-col">
+                  <button
+                    type="button"
+                    class="gdrive-connect-btn"
+                    :disabled="driveConnecting"
+                    @click="connectDriveAction(permGDriveWrite)"
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 2L2 19h20L12 2z"/>
+                      <path d="M7.5 14h9"/>
+                    </svg>
+                    <span>{{ driveConnecting ? 'Connecting to Google...' : 'Connect Google Drive' }}</span>
+                  </button>
+                  <button type="button" class="gdrive-cfg-link" @click="showDriveClientConfig = !showDriveClientConfig">
+                    {{ showDriveClientConfig ? 'Hide OAuth Client ID' : (customGoogleClientId ? 'Custom OAuth Client ID active' : 'Optional: Custom OAuth Client ID') }}
+                  </button>
+                  <div v-if="showDriveClientConfig" class="gdrive-cfg-box">
+                    <input
+                      v-model="customGoogleClientId"
+                      type="text"
+                      class="gdrive-cfg-input"
+                      placeholder="xxxx.apps.googleusercontent.com"
+                    />
+                    <button type="button" class="gdrive-mini-btn primary" @click="saveGoogleClientIdSetting">Save</button>
+                  </div>
+                </div>
+                <div v-if="driveError" class="gdrive-err-box">{{ driveError }}</div>
+              </div>
             </div>
 
             <div class="perm-foot">
@@ -1909,10 +2301,69 @@ onUnmounted(() => {
 
                   <div class="bubble" :class="{ streaming: msg.streaming }">{{ msg.text }}</div>
 
+                  <div v-if="msg.driveFiles && msg.driveFiles.length" class="drive-chat-files">
+                    <button
+                      v-for="df in msg.driveFiles"
+                      :key="df.id"
+                      type="button"
+                      class="drive-chat-chip"
+                      :title="'Attach ' + df.name"
+                      @click="attachDriveFile(df)"
+                    >
+                      <span class="drive-chip-badge">{{ df.badge }}</span>
+                      <span class="drive-chip-name">{{ df.name }}</span>
+                      <span class="drive-chip-plus">+ Attach</span>
+                    </button>
+                  </div>
+
+                  <div v-if="msg.driveSavedUrl" class="drive-saved-bar">
+                    <a :href="msg.driveSavedUrl" target="_blank" rel="noopener noreferrer" class="drive-open-link">
+                      ↗ Open "{{ msg.driveSavedName || 'File' }}" in Google Drive
+                    </a>
+                  </div>
+
+                  <div v-if="msg.driveAction" class="drive-action-bar">
+                    <button
+                      v-if="msg.driveAction === 'connect-read'"
+                      type="button"
+                      class="drive-inline-btn"
+                      :disabled="driveConnecting"
+                      @click="connectDriveAction(false)"
+                    >
+                      {{ driveConnecting ? 'Connecting...' : 'Connect Google Drive (Read)' }}
+                    </button>
+                    <button
+                      v-else-if="msg.driveAction === 'connect-write'"
+                      type="button"
+                      class="drive-inline-btn"
+                      :disabled="driveConnecting"
+                      @click="connectDriveAction(true)"
+                    >
+                      {{ driveConnecting ? 'Connecting...' : 'Connect Google Drive (Read & Write)' }}
+                    </button>
+                    <button
+                      v-else-if="msg.driveAction === 'browse'"
+                      type="button"
+                      class="drive-inline-btn"
+                      @click="openDrivePicker"
+                    >
+                      Browse Google Drive
+                    </button>
+                  </div>
+
                   <div v-if="msg.role === 'assistant'" class="msg-meta">
                     <span>{{ msg.meta }}</span>
                     <button v-if="msg.studioLink" type="button" class="copy-btn" @click="studioMode = msg.studioLink">
                       Open {{ msg.studioLink === 'canvas' ? 'Canvas' : (msg.studioLink === 'quiz' ? 'Quiz' : 'Writer') }}
+                    </button>
+                    <button
+                      v-if="permGDriveWrite && !msg.streaming && msg.text"
+                      type="button"
+                      class="copy-btn"
+                      :disabled="driveSaving"
+                      @click="saveMessageToDrive(msg)"
+                    >
+                      {{ msg.driveSavedUrl ? 'Saved to Drive ✓' : 'Save to Drive' }}
                     </button>
                     <button type="button" class="copy-btn" @click="copyMessage(msg)">
                       {{ msg.copied ? 'Copied!' : 'Copy' }}
@@ -1980,6 +2431,15 @@ onUnmounted(() => {
                   <span class="upload-info">
                     <strong>Upload PDF</strong>
                     <small>Extract &amp; analyze PDF text locally</small>
+                  </span>
+                </button>
+                <button type="button" class="upload-opt" @click="openDrivePicker">
+                  <span class="upload-ico drive">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 19h20L12 2z"/><path d="M7.5 14h9"/></svg>
+                  </span>
+                  <span class="upload-info">
+                    <strong>Import from Google Drive</strong>
+                    <small>{{ driveConnected ? driveSession.email : 'Docs, Sheets, Slides, PDFs & files' }}</small>
                   </span>
                 </button>
 
@@ -2143,6 +2603,7 @@ onUnmounted(() => {
             </div>
             <button type="button" class="studio-btn" @click="copyCanvasCode">{{ canvasCopied ? 'Copied!' : 'Copy' }}</button>
             <button type="button" class="studio-btn" @click="downloadCanvasHtml">Download</button>
+            <button type="button" class="studio-btn" :disabled="driveSaving || !canvasHtml" @click="saveCanvasToDrive">Save to Drive</button>
             <button type="button" class="studio-btn" @click="openCanvasTab">Open</button>
             <button type="button" class="studio-btn close" title="Close Canvas" @click="studioMode = null">×</button>
           </div>
@@ -2196,6 +2657,7 @@ onUnmounted(() => {
             </button>
             <button type="button" class="studio-btn" @click="copyWriterDoc">{{ writerCopied ? 'Copied!' : 'Copy' }}</button>
             <button type="button" class="studio-btn" @click="downloadWriterDoc">Download</button>
+            <button type="button" class="studio-btn" :disabled="driveSaving || !writerDoc" @click="saveWriterToDrive">Save to Drive</button>
             <button type="button" class="studio-btn close" title="Close Writer" @click="studioMode = null">×</button>
           </div>
         </div>
@@ -2319,6 +2781,56 @@ onUnmounted(() => {
           <span>{{ quizAnsweredCount }} / {{ quizData.questions.length }} answered</span>
         </div>
       </aside>
+      </div>
+    </div>
+
+    <!-- Google Drive File Browser Modal -->
+    <div v-if="showDrivePicker" class="drive-modal-backdrop" @click="showDrivePicker = false">
+      <div class="drive-modal" role="dialog" aria-modal="true" aria-label="Import from Google Drive" @click.stop>
+        <div class="drive-modal-head">
+          <div>
+            <strong>Import from Google Drive</strong>
+            <small>{{ driveSession?.email || 'Connected Account' }} • Docs, Sheets, Slides, PDFs &amp; code</small>
+          </div>
+          <button type="button" class="drive-modal-x" title="Close" @click="showDrivePicker = false">×</button>
+        </div>
+
+        <div class="drive-modal-search">
+          <input
+            v-model="driveSearchQuery"
+            type="text"
+            class="drive-search-input"
+            placeholder="Search your Google Drive files..."
+            @keydown.enter.prevent="refreshDriveFiles()"
+          />
+          <button type="button" class="drive-search-btn" :disabled="driveLoadingFiles" @click="refreshDriveFiles()">
+            {{ driveLoadingFiles ? 'Searching...' : 'Search' }}
+          </button>
+        </div>
+
+        <div v-if="driveError" class="gdrive-err-box drive-modal-err">{{ driveError }}</div>
+
+        <div class="drive-modal-list">
+          <div v-if="driveLoadingFiles" class="drive-empty">Loading files from your Google Drive...</div>
+          <div v-else-if="!driveFiles.length" class="drive-empty">No matching files found in your Google Drive.</div>
+          <button
+            v-for="f in driveFiles"
+            :key="f.id"
+            type="button"
+            class="drive-file-row"
+            :disabled="!f.readable || driveAttachingId === f.id"
+            @click="attachDriveFile(f)"
+          >
+            <span class="drive-chip-badge" :class="'b-' + f.badge.toLowerCase()">{{ f.badge }}</span>
+            <span class="drive-file-meta">
+              <strong>{{ f.name }}</strong>
+              <small>{{ f.kindLabel }}{{ f.modifiedTime ? ' • ' + f.modifiedTime.slice(0, 10) : '' }}</small>
+            </span>
+            <span class="drive-file-act">
+              {{ driveAttachingId === f.id ? 'Reading...' : (f.readable ? 'Attach' : 'Unsupported') }}
+            </span>
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -2911,8 +3423,8 @@ onUnmounted(() => {
   position: absolute;
   top: calc(100% + 10px);
   right: 0;
-  width: 326px;
-  max-height: min(84vh, 640px);
+  width: 332px;
+  max-height: min(86vh, 690px);
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: none;
@@ -4445,6 +4957,420 @@ onUnmounted(() => {
 
 .lemai-root.has-studio .studio-head {
   padding-right: 96px;
+}
+
+/* ---------- Google Drive Connection Card, Inline Actions & Picker Modal ---------- */
+.gdrive-card {
+  margin-top: 4px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(41, 182, 224, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.gdrive-card.connected {
+  border-color: rgba(8, 198, 82, 0.34);
+  background: rgba(8, 198, 82, 0.07);
+}
+
+.gdrive-connect-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gdrive-connect-btn {
+  width: 100% !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 8px;
+  padding: 8px 12px !important;
+  margin: 0 !important;
+  border-radius: 10px !important;
+  border: none !important;
+  background: linear-gradient(135deg, #26a99c 0%, #29b6e0 100%) !important;
+  color: #ffffff !important;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: filter 0.14s ease, transform 0.12s ease;
+}
+
+.gdrive-connect-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.gdrive-connect-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.gdrive-cfg-link {
+  background: transparent !important;
+  border: none !important;
+  padding: 2px 0 !important;
+  margin: 0 !important;
+  color: var(--text-muted) !important;
+  font-size: 11px;
+  text-align: center;
+  cursor: pointer;
+}
+.gdrive-cfg-link:hover {
+  color: var(--text) !important;
+  text-decoration: underline;
+}
+
+.gdrive-cfg-box {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.gdrive-cfg-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px !important;
+  border-radius: 8px !important;
+  border: 1px solid var(--border) !important;
+  background: var(--bg) !important;
+  color: var(--text) !important;
+  font-size: 11.5px;
+}
+
+.gdrive-connected-row {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.gdrive-acct {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.gdrive-acct strong {
+  display: block;
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gdrive-acct small {
+  display: block;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.gdrive-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #08c652;
+  box-shadow: 0 0 8px rgba(8, 198, 82, 0.7);
+  flex-shrink: 0;
+}
+
+.gdrive-acct-btns {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.gdrive-mini-btn {
+  padding: 5px 9px !important;
+  margin: 0 !important;
+  border-radius: 8px !important;
+  border: 1px solid var(--border) !important;
+  background: var(--bg) !important;
+  color: var(--text) !important;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.gdrive-mini-btn.primary {
+  background: rgba(41, 182, 224, 0.16) !important;
+  border-color: rgba(41, 182, 224, 0.4) !important;
+  color: #38bdf8 !important;
+}
+.gdrive-mini-btn.danger {
+  color: #f87171 !important;
+  border-color: rgba(248, 113, 113, 0.35) !important;
+}
+
+.gdrive-err-box {
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  color: #fca5a5;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.lemai-root[data-lemai-theme="light"] .gdrive-err-box {
+  color: #b91c1c;
+}
+
+.upload-ico.drive {
+  background: rgba(41, 182, 224, 0.16);
+  color: #38bdf8;
+}
+
+.drive-chat-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.drive-chat-chip {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px;
+  padding: 5px 10px !important;
+  margin: 0 !important;
+  border-radius: 999px !important;
+  border: 1px solid var(--border) !important;
+  background: rgba(41, 182, 224, 0.08) !important;
+  color: var(--text) !important;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.drive-chat-chip:hover {
+  border-color: rgba(41, 182, 224, 0.45) !important;
+  background: rgba(41, 182, 224, 0.16) !important;
+}
+
+.drive-chip-badge {
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(41, 182, 224, 0.18);
+  color: #38bdf8;
+  flex-shrink: 0;
+}
+.drive-chip-badge.b-gdoc { background: rgba(59, 130, 246, 0.2); color: #60a5fa; }
+.drive-chip-badge.b-sheet { background: rgba(34, 197, 94, 0.2); color: #4ade80; }
+.drive-chip-badge.b-slides { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+.drive-chip-badge.b-pdf { background: rgba(239, 68, 68, 0.2); color: #f87171; }
+
+.drive-chip-name {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.drive-chip-plus {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #38bdf8;
+}
+
+.drive-saved-bar,
+.drive-action-bar {
+  margin-top: 6px;
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.drive-open-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(8, 198, 82, 0.38);
+  background: rgba(8, 198, 82, 0.12);
+  color: var(--accent-bright) !important;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.drive-open-link:hover {
+  background: rgba(8, 198, 82, 0.22);
+}
+
+.drive-inline-btn {
+  padding: 6px 12px !important;
+  margin: 0 !important;
+  border-radius: 999px !important;
+  border: 1px solid rgba(41, 182, 224, 0.45) !important;
+  background: rgba(41, 182, 224, 0.14) !important;
+  color: #38bdf8 !important;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.drive-inline-btn:hover:not(:disabled) {
+  background: rgba(41, 182, 224, 0.24) !important;
+}
+
+.drive-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(6px);
+  display: grid;
+  place-items: center;
+  padding: 16px;
+}
+
+.drive-modal {
+  width: min(560px, 100%);
+  max-height: min(82vh, 620px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 20px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.drive-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.drive-modal-head strong {
+  display: block;
+  font-size: 14.5px;
+  color: var(--text);
+}
+.drive-modal-head small {
+  display: block;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.drive-modal-x {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px !important;
+  border: 1px solid var(--border) !important;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+  font-size: 18px;
+  cursor: pointer;
+}
+.drive-modal-x:hover {
+  color: var(--text) !important;
+  background: var(--bg-pill-hover) !important;
+}
+
+.drive-modal-search {
+  display: flex;
+  gap: 8px;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.drive-search-input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px !important;
+  border-radius: 10px !important;
+  border: 1px solid var(--border) !important;
+  background: var(--bg) !important;
+  color: var(--text) !important;
+  font-size: 13px;
+}
+
+.drive-search-btn {
+  padding: 0 14px !important;
+  margin: 0 !important;
+  border-radius: 10px !important;
+  border: none !important;
+  background: linear-gradient(135deg, #26a99c 0%, #29b6e0 100%) !important;
+  color: #ffffff !important;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.drive-modal-err {
+  margin: 10px 16px 0;
+}
+
+.drive-modal-list {
+  flex: 1;
+  min-height: 180px;
+  overflow-y: auto;
+  scrollbar-width: none;
+  padding: 10px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.drive-modal-list::-webkit-scrollbar { display: none; }
+
+.drive-empty {
+  padding: 28px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.drive-file-row {
+  width: 100% !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 10px;
+  padding: 9px 11px !important;
+  margin: 0 !important;
+  border-radius: 12px !important;
+  border: 1px solid var(--border) !important;
+  background: rgba(255, 255, 255, 0.025) !important;
+  color: var(--text) !important;
+  text-align: left !important;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.drive-file-row:hover:not(:disabled) {
+  background: var(--bg-pill-hover) !important;
+  border-color: rgba(41, 182, 224, 0.4) !important;
+}
+.drive-file-row:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.drive-file-meta {
+  flex: 1;
+  min-width: 0;
+}
+.drive-file-meta strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.drive-file-meta small {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.drive-file-act {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #38bdf8;
+  flex-shrink: 0;
 }
 
 @media (max-width: 900px) {

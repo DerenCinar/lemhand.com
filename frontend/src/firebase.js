@@ -2,7 +2,7 @@ import { initializeApp } from 'firebase/app';
 import { getFirestore } from 'firebase/firestore';
 import { getAuth } from 'firebase/auth';
 
-const firebaseConfig = {
+export const firebaseConfig = {
   apiKey: "AIzaSyCWp6dqShdHCCtvLlJA03QMMqqb6LSePSU",
   authDomain: "lemhand-6de2a.firebaseapp.com",
   databaseURL: "https://lemhand-6de2a-default-rtdb.firebaseio.com",
