@@ -718,84 +718,278 @@ export async function saveSheetToDrive({ name, content } = {}) {
   };
 }
 
-export function contentToSlidesData(content, fallbackTitle = "LemAI Presentation") {
-  const txt = String(content || "").trim();
-  let deckTitle = fallbackTitle || "LemAI Presentation";
-  const h1M = txt.match(/^#\s+([^\n]+)/m);
-  if (h1M) deckTitle = h1M[1].replace(/[*_`]+/g, "").trim().slice(0, 72);
+function truncateFactBullet(raw, maxLen = 178) {
+  const s = String(raw || "")
+    .replace(/\[[^\]]{1,24}\]/g, " ")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (s.length <= maxLen) return s;
+  const cut = s.slice(0, maxLen - 3);
+  const lastBreak = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("; "), cut.lastIndexOf(", "), cut.lastIndexOf(" "));
+  const cleanCut = lastBreak >= Math.floor(maxLen * 0.55) ? cut.slice(0, lastBreak) : cut;
+  return cleanCut.replace(/[,;:\-\s]+$/, "") + "...";
+}
+
+function deriveSlideSectionHeading(sentence, slideIndex, fallbackTopic = "") {
+  const clean = String(sentence || "").trim();
+  const colonM = clean.match(/^([A-ZÄÖÜÑ][^:.]{2,42}):\s+/);
+  if (colonM) return colonM[1].trim();
+  const words = clean.replace(/[^a-zA-Z0-9äöüßÄÖÜáéíóúñÁÉÍÓÚÑ\s-]/g, " ").trim().split(/\s+/).filter(Boolean);
+  if (slideIndex === 0 && fallbackTopic) return `${fallbackTopic.slice(0, 42)}: Overview`;
+  if (words.length >= 3) {
+    const titleWords = words.slice(0, 4).join(" ");
+    if (titleWords.length >= 6 && titleWords.length <= 44) return titleWords;
+  }
+  return slideIndex === 0 ? "Overview" : `Key Point ${slideIndex + 1}`;
+}
+
+export function buildSlidesFromResearch(topic, research, requestedCount = 0) {
+  const cleanTopic = String(topic || research?.title || "Presentation").trim();
+  const deckTitle = (cleanTopic.length >= 2 ? cleanTopic : (research?.title || "LemAI Presentation")).slice(0, 72);
+  const langLabel = research?.lang && research.lang !== "en" ? ` (${research.lang.toUpperCase()})` : "";
+  const sourceTitle = research?.title || deckTitle;
+  const sourceUrl = research?.url || "";
+  const subtitle = sourceTitle
+    ? `Fact-Based Presentation • Source: Wikipedia${langLabel} — ${sourceTitle}`.slice(0, 96)
+    : "Generated with LemAI • LemHand Ecosystem";
+
+  const maxContentSlides = requestedCount > 0 ? Math.max(3, Math.min(10, requestedCount - 1)) : 6;
+  const seen = new Set();
+  const takeUniqueBullets = (sentences, limit = 4) => {
+    const cleanedPool = (sentences || [])
+      .filter((raw) => !/:\s*$/.test(String(raw || "").trim())) // skip lead-ins ending in ":"
+      .map((raw) => truncateFactBullet(raw, 195))
+      .filter((b) => b.length >= 22);
+    // Prefer complete sentences (no ellipsis) first, then keep original order fallback
+    const complete = cleanedPool.filter((b) => !b.endsWith("..."));
+    const ordered = complete.length >= Math.min(2, limit) ? complete : cleanedPool;
+    const out = [];
+    for (const bullet of ordered) {
+      const key = bullet.slice(0, 70).toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(bullet);
+      if (out.length >= limit) break;
+    }
+    return out;
+  };
 
   const slides = [];
+
+  // 1. Lead Overview slide
+  const leadBullets = takeUniqueBullets(research?.leadSentences || [], 4);
+  if (leadBullets.length) {
+    slides.push({
+      title: `${sourceTitle}: Overview`.slice(0, 62),
+      bullets: leadBullets,
+    });
+  }
+
+  // 2. Topical diversity first: pick 1 representative slide from each distinct H2 group before filling remaining slots
+  const sections = Array.isArray(research?.sections) ? research.sections : [];
+  const usedSecIdx = new Set();
+  const usedGroups = new Set();
+
+  for (let i = 0; i < sections.length && slides.length < maxContentSlides; i++) {
+    const sec = sections[i];
+    const grp = String(sec.group || sec.heading || "").toLowerCase();
+    if (grp && usedGroups.has(grp)) continue;
+    const bullets = takeUniqueBullets(sec.sentences || [], 4);
+    if (bullets.length >= 2 || (bullets.length === 1 && sections.length <= 3)) {
+      usedSecIdx.add(i);
+      if (grp) usedGroups.add(grp);
+      slides.push({
+        title: String(sec.heading || "Details").trim().slice(0, 62),
+        bullets,
+      });
+    }
+  }
+
+  // 3. Fill remaining slide slots with other informative subsections in order
+  for (let i = 0; i < sections.length && slides.length < maxContentSlides; i++) {
+    if (usedSecIdx.has(i)) continue;
+    const sec = sections[i];
+    const bullets = takeUniqueBullets(sec.sentences || [], 4);
+    if (bullets.length >= 2) {
+      usedSecIdx.add(i);
+      slides.push({
+        title: String(sec.heading || "Details").trim().slice(0, 62),
+        bullets,
+      });
+    }
+  }
+
+  // 3. If deck still needs content slides and a section had lots of facts, expand cleanly
+  if (slides.length < Math.min(4, maxContentSlides)) {
+    for (const sec of sections) {
+      if (slides.length >= maxContentSlides) break;
+      const extraBullets = takeUniqueBullets(sec.sentences || [], 4);
+      if (extraBullets.length >= 2) {
+        slides.push({
+          title: `${String(sec.heading || "Details").trim().slice(0, 46)} — Key Facts`,
+          bullets: extraBullets,
+        });
+      }
+    }
+  }
+
+  // 4. Fallback paragraph split from raw research.text if sections were sparse
+  if (!slides.length && research?.text) {
+    const rawSents = String(research.text)
+      .split(/\n+/)
+      .filter((l) => l.length >= 28 && !/^==/.test(l));
+    for (let i = 0; i < rawSents.length && slides.length < maxContentSlides; i += 3) {
+      const b = takeUniqueBullets(rawSents.slice(i, i + 4), 4);
+      if (b.length) {
+        slides.push({
+          title: deriveSlideSectionHeading(b[0], slides.length, sourceTitle),
+          bullets: b,
+        });
+      }
+    }
+  }
+
+  // 5. Takeaways & Reference slide if room remains and deck already has real facts
+  if (slides.length >= 2 && slides.length < maxContentSlides && sourceUrl) {
+    const takeawayBullets = [];
+    for (const sl of slides.slice(0, 3)) {
+      if (sl.bullets[0]) takeawayBullets.push(`${sl.title}: ${truncateFactBullet(sl.bullets[0], 125)}`);
+    }
+    takeawayBullets.push(`Reference: Wikipedia article "${sourceTitle}" (${sourceUrl})`.slice(0, 178));
+    slides.push({
+      title: "Key Takeaways & Source",
+      bullets: takeawayBullets.slice(0, 4),
+    });
+  }
+
+  const mdParts = [`# ${deckTitle}`];
+  for (const sl of slides) {
+    mdParts.push(`## ${sl.title}\n${sl.bullets.map((b) => `- ${b}`).join("\n")}`);
+  }
+  return {
+    deckTitle,
+    subtitle,
+    slides: slides.slice(0, 10),
+    markdown: mdParts.join("\n\n"),
+    sourceUrl,
+    sourceTitle,
+  };
+}
+
+export function buildDocFromResearch(topic, research) {
+  const title = String(topic || research?.title || "Research Document").trim().slice(0, 80);
+  const parts = [`# ${title}`];
+  if (research?.leadSentences?.length) {
+    parts.push("## Overview\n" + research.leadSentences.slice(0, 5).join(" "));
+  }
+  for (const sec of (research?.sections || []).slice(0, 7)) {
+    if (!sec?.sentences?.length) continue;
+    parts.push(`## ${sec.heading}\n` + sec.sentences.slice(0, 6).map((s) => `- ${s}`).join("\n"));
+  }
+  if (research?.url) {
+    parts.push(`## Source\n- Wikipedia: ${research.title} (${research.url})`);
+  }
+  return parts.join("\n\n");
+}
+
+export function contentToSlidesData(content, fallbackTitleOrOptions = "LemAI Presentation") {
+  const opts = typeof fallbackTitleOrOptions === "object" && fallbackTitleOrOptions !== null
+    ? fallbackTitleOrOptions
+    : { title: fallbackTitleOrOptions };
+  const txt = String(content || "").trim();
+  let deckTitle = String(opts.title || "LemAI Presentation").trim();
+  const h1M = txt.match(/^#\s+([^\n]+)/m);
+  if (h1M && !opts.title) {
+    deckTitle = h1M[1].replace(/[*_`]+/g, "").trim().slice(0, 72);
+  } else if (h1M && (!deckTitle || /^LemAI Presentation$/i.test(deckTitle))) {
+    deckTitle = h1M[1].replace(/[*_`]+/g, "").trim().slice(0, 72);
+  }
+
+  const requestedCount = Number(opts.requestedCount) || 0;
   const rawSections = txt.split(/\n(?=#{2,3}\s+)/);
 
+  if (rawSections.length < 2 && opts.research) {
+    return buildSlidesFromResearch(deckTitle, opts.research, requestedCount);
+  }
+
+  const slides = [];
   if (rawSections.length >= 2) {
     for (const sec of rawSections) {
       const lines = sec.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       if (!lines.length) continue;
       if (/^#\s+/.test(lines[0]) && lines.length === 1) continue;
-      const rawHeading = lines[0].replace(/^#{1,3}\s+/, "").replace(/^Slide\s+\d+\s*[:.-]\s*/i, "").trim();
-      const bodyLines = lines.slice(1)
-        .map((l) => l.replace(/^[-*•\d.)\s]+/, "").replace(/\*\*([^*]+)\*\*/g, "$1").trim())
+      const rawHeading = lines[0]
+        .replace(/^#{1,3}\s+/, "")
+        .replace(/^Slide\s+\d+\s*[:.-]\s*/i, "")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .trim();
+      const rawBodyLines = lines.slice(1)
+        .map((l) => l.replace(/^[-*•\d.)\s]+/, "").trim())
         .filter((l) => l.length >= 2);
-      if (rawHeading && bodyLines.length) {
-        slides.push({ title: rawHeading.slice(0, 65), bullets: bodyLines.slice(0, 6) });
+      const cleanBullets = [];
+      for (const line of rawBodyLines) {
+        if (line.length > 210) {
+          const sents = line.split(/(?<=[.!?])\s+/).filter((s) => s.trim().length >= 12);
+          for (const s of (sents.length ? sents : [line])) {
+            cleanBullets.push(truncateFactBullet(s, 178));
+          }
+        } else {
+          cleanBullets.push(truncateFactBullet(line, 178));
+        }
+      }
+      if (rawHeading && cleanBullets.length) {
+        for (let i = 0; i < cleanBullets.length && slides.length < 10; i += 4) {
+          const partTitle = i === 0 ? rawHeading : `${rawHeading.slice(0, 48)} (Part ${Math.floor(i / 4) + 1})`;
+          slides.push({ title: partTitle.slice(0, 62), bullets: cleanBullets.slice(i, i + 4) });
+        }
       }
     }
   }
 
   if (!slides.length && txt.length >= 30) {
-    // Split numbered items, paragraphs, or sentences into structured 3-bullet slides
     const paras = txt
       .split(/\n\s*\n/)
-      .map((p) => p.replace(/^#+\s+/, "").replace(/\*\*([^*]+)\*\*/g, "$1").trim())
+      .map((p) => p.replace(/^#+\s+/, "").trim())
       .filter((p) => p.length >= 12 && p !== deckTitle);
-    const items = paras.length >= 2
-      ? paras
-      : txt.split(/(?<=[.!?])\s+/).filter((s) => s.trim().length >= 12);
-
-    const chunkSize = 3;
-    for (let i = 0; i < items.length && slides.length < 7; i += chunkSize) {
-      const chunk = items.slice(i, i + chunkSize).map((s) => s.slice(0, 180));
-      slides.push({
-        title: slides.length === 0 ? "Key Points" : `Section ${slides.length + 1}`,
-        bullets: chunk,
-      });
+    const items = [];
+    for (const p of (paras.length >= 2 ? paras : [txt])) {
+      const sents = p.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter((s) => s.length >= 14);
+      items.push(...(sents.length ? sents : [p]));
+    }
+    const maxSlides = requestedCount > 0 ? Math.max(3, Math.min(9, requestedCount - 1)) : 7;
+    for (let i = 0; i < items.length && slides.length < maxSlides; i += 3) {
+      const chunk = items.slice(i, i + 3).map((s) => truncateFactBullet(s, 178)).filter((b) => b.length >= 8);
+      if (chunk.length) {
+        slides.push({
+          title: deriveSlideSectionHeading(chunk[0], slides.length, deckTitle).slice(0, 62),
+          bullets: chunk,
+        });
+      }
     }
   }
 
   if (!slides.length) {
-    const cleanTopic = deckTitle.replace(/^LemAI Presentation$/i, "Key Topic");
-    slides.push(
-      {
-        title: `Overview of ${cleanTopic}`,
-        bullets: [
-          `Core concepts and purpose of ${cleanTopic}`,
-          "Why this topic matters today",
-          "Key context and goals covered in this deck",
-        ],
-      },
-      {
-        title: "Core Pillars & Highlights",
-        bullets: [
-          "Primary principles and foundational facts",
-          "Practical real-world applications",
-          "Important trade-offs and considerations",
-        ],
-      },
-      {
-        title: "Summary & Next Steps",
-        bullets: [
-          `Key takeaways from ${cleanTopic}`,
-          "Recommended next actions",
-          "Created directly with LemAI",
-        ],
-      }
-    );
+    const cleanTopic = deckTitle.replace(/^LemAI Presentation$/i, "Notes") || "Notes";
+    slides.push({
+      title: cleanTopic.slice(0, 62),
+      bullets: [
+        txt && txt !== cleanTopic
+          ? truncateFactBullet(txt, 178)
+          : `Topic: ${cleanTopic} (enable Web Search or add details in chat to populate more slides).`,
+      ],
+    });
   }
 
-  return { deckTitle: deckTitle.slice(0, 72), slides: slides.slice(0, 10) };
+  return {
+    deckTitle: deckTitle.slice(0, 72),
+    subtitle: opts.subtitle || "Generated with LemAI • LemHand Ecosystem",
+    slides: slides.slice(0, 10),
+  };
 }
 
-export async function buildPptxArrayBuffer({ deckTitle, slides }) {
+export async function buildPptxArrayBuffer({ deckTitle, subtitle = "", slides }) {
   const mod = await import("pptxgenjs");
   const PptxGenJS = mod.default || mod;
   const pptx = new PptxGenJS();
@@ -808,12 +1002,16 @@ export async function buildPptxArrayBuffer({ deckTitle, slides }) {
   cover.background = { color: "0E1311" };
   cover.addShape(pptx.ShapeType.rect, { x: 0.7, y: 1.55, w: 0.1, h: 2.3, fill: { color: "10B981" } });
   cover.addText(deckTitle, {
-    x: 1.05, y: 1.55, w: 11.2, h: 1.5,
-    fontSize: 36, bold: true, color: "F4FBF7", fontFace: "Arial",
+    x: 1.05, y: 1.55, w: 11.2, h: 1.65,
+    fontSize: 36, bold: true, color: "F4FBF7", fontFace: "Arial", valign: "top",
   });
-  cover.addText("Generated with LemAI • LemHand Ecosystem", {
-    x: 1.05, y: 3.3, w: 9.0, h: 0.5,
+  cover.addText(subtitle || "Generated with LemAI • LemHand Ecosystem", {
+    x: 1.05, y: 3.42, w: 11.0, h: 0.5,
     fontSize: 15, color: "7FD4A8", fontFace: "Arial",
+  });
+  cover.addText(`${slides.length + 1} slides`, {
+    x: 1.05, y: 6.88, w: 3.0, h: 0.35,
+    fontSize: 11, color: "6F8378", fontFace: "Arial",
   });
 
   // Content Slides
@@ -822,34 +1020,50 @@ export async function buildPptxArrayBuffer({ deckTitle, slides }) {
     slide.background = { color: "121715" };
     slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 13.33, h: 0.08, fill: { color: "10B981" } });
     slide.addText(s.title, {
-      x: 0.8, y: 0.48, w: 11.7, h: 0.8,
-      fontSize: 26, bold: true, color: "F4FBF7", fontFace: "Arial",
+      x: 0.75, y: 0.42, w: 11.8, h: 0.76,
+      fontSize: 25, bold: true, color: "F4FBF7", fontFace: "Arial", valign: "middle",
     });
-    const bulletRuns = s.bullets.map((b) => ({
+    slide.addShape(pptx.ShapeType.rect, {
+      x: 0.75, y: 1.32, w: 11.83, h: 5.38,
+      fill: { color: "171F1C" },
+      line: { color: "24362E", pt: 1 },
+    });
+    const safeBullets = (s.bullets || []).slice(0, 4);
+    const bulletRuns = safeBullets.map((b) => ({
       text: b,
-      options: { bullet: { indent: 18 }, breakLine: true, paraSpaceAfter: 10 },
+      options: { bullet: { indent: 16 }, breakLine: true, paraSpaceAfter: 12 },
     }));
     slide.addText(bulletRuns, {
-      x: 0.9, y: 1.45, w: 11.4, h: 5.2,
-      fontSize: 18, color: "D5E2DA", fontFace: "Arial", valign: "top",
+      x: 1.0, y: 1.54, w: 11.3, h: 4.95,
+      fontSize: 15.5, color: "DCE8E1", fontFace: "Arial", valign: "top", lineSpacingMultiple: 1.22,
+    });
+    slide.addText(deckTitle.slice(0, 56), {
+      x: 0.75, y: 6.92, w: 8.5, h: 0.35,
+      fontSize: 10.5, color: "6F8378", fontFace: "Arial",
     });
     slide.addText(`${idx + 2} / ${slides.length + 1}`, {
-      x: 11.5, y: 6.95, w: 1.3, h: 0.35,
-      fontSize: 11, color: "6F8378", align: "right", fontFace: "Arial",
+      x: 11.5, y: 6.92, w: 1.08, h: 0.35,
+      fontSize: 10.5, color: "6F8378", align: "right", fontFace: "Arial",
     });
   });
 
   return pptx.write({ outputType: "arraybuffer" });
 }
 
-export async function saveSlidesToDrive({ name, content } = {}) {
+export async function saveSlidesToDrive({ name, content, subtitle = "", slidesData = null } = {}) {
   assertWriteAuth();
-  const parsed = contentToSlidesData(content, name || "LemAI Presentation");
+  const parsed = slidesData?.slides?.length
+    ? {
+        deckTitle: String(name || slidesData.deckTitle || "LemAI Presentation").trim().slice(0, 72),
+        subtitle: subtitle || slidesData.subtitle || "",
+        slides: slidesData.slides.slice(0, 10),
+      }
+    : contentToSlidesData(content, { title: name || "LemAI Presentation", subtitle });
   const safeName = String(name || parsed.deckTitle || `LemAI Slides ${new Date().toISOString().slice(0, 10)}`)
     .replace(/\.(pptx|ppt)$/i, "")
     .trim();
 
-  const pptxBuf = await buildPptxArrayBuffer({ deckTitle: safeName, slides: parsed.slides });
+  const pptxBuf = await buildPptxArrayBuffer({ deckTitle: safeName, subtitle: parsed.subtitle, slides: parsed.slides });
   const boundary = `-------lemai_slides_${Date.now().toString(36)}`;
   const metadata = { name: safeName, mimeType: MIME_GSLIDE };
   const head =
@@ -944,9 +1158,12 @@ export function detectDriveIntent(rawText) {
     !isQuizReq &&
     (
       /\b(save|add|put|turn|convert|upload|export|store|send|move|copy|speicher|füge|mach)\b[\s\S]*\b(google\s+drive|gdrive|my\s+drive|google\s+(?:doc|sheet|slide))/i.test(low) ||
-      /\b(create|make|build|generate|write|new|erstell)\s+(?:a\s+|an\s+|new\s+)?(?:google\s+(?:doc(?:ument)?|sheet(?:s)?|spreadsheet|slide(?:s)?(?:\s+(?:deck|presentation))?)|spreadsheet\s+(?:in|on|for)|presentation\s+(?:in|on|for)|file\s+(?:in|on|to)\s+(?:my\s+)?(?:google\s+drive|drive))/i.test(low)
+      /\b(create|make|build|generate|write|new|erstell)\s+(?:a\s+|an\s+|new\s+|ein(?:e|en)?\s+)?(?:\d+[-\s]*(?:slide|page|folien)[s]?\s+)?(?:google\s+(?:doc(?:ument)?|sheet(?:s)?|spreadsheet|slide(?:s)?(?:\s+(?:deck|presentation))?)|spreadsheet\s+(?:in|on|for|about|über|sobre)|presentation\s+(?:in|on|for|about|über|sobre)|slide\s*deck\s+(?:in|on|for|about|über|sobre)|präsentation\s+(?:in|über|zu|für)|file\s+(?:in|on|to)\s+(?:my\s+)?(?:google\s+drive|drive))/i.test(low)
     );
   if (isSaveAction) {
+    const slideCountM = low.match(/\b(\d{1,2})\s*[-\s]?\s*(?:slides?|folien|diapositivas)\b/i);
+    const slideCount = slideCountM ? Math.min(12, Math.max(3, parseInt(slideCountM[1], 10))) : 0;
+
     const titleM =
       t.match(/\b(?:called|named|titled|as|namens)\s+["'“‘]([^"'”’\n]{2,80})["'”’]/i) ||
       t.match(/\b(?:called|named|titled|as|namens)\s+([^,\n?!.]{2,60}?)(?=\s+(?:to|in|on|with|saying|containing|about|and)\b|[.,?!]|$)/i);
@@ -961,16 +1178,26 @@ export function detectDriveIntent(rawText) {
         action: "write_and_save",
         task: "write_and_save",
         targetType,
+        slideCount,
         writePrompt: combinedM[1].trim(),
         title: titleM ? titleM[1].trim() : "",
         asGoogleDoc: targetType === "doc" && (!/\.(txt|md|html|csv|json)\b/i.test(low)),
       };
     }
 
-    // Fresh Sheet or Slides topic without prior context: e.g. "Create a Google Sheet for a monthly budget" / "Make Google Slides about Mars"
-    const topicM = t.match(/\b(?:about|for|on|über|sobre)\s+([^\n?!]{3,80})/i);
+    // Fresh Doc, Sheet, or Slides topic without prior context:
+    // e.g. "Create a 6-slide Google Slides about Mars" / "Make a presentation on Photosynthesis in Google Drive"
+    const topicM =
+      t.match(/\b(?:about|for|on|regarding|covering|explaining|über|zum\s+thema|sobre)\s+([^\n?!]{2,95})/i) ||
+      t.match(/\b(?:google\s+(?:slides?|doc(?:ument)?)|presentation|slide\s*deck|präsentation)\s*[:\-]\s*([^\n?!]{2,95})/i);
     const freshTopic = topicM
-      ? topicM[1].replace(/\s+(?:in|into|on|to)\s+(?:my\s+)?(?:google\s+drive|drive|google\s+(?:doc|sheet|slide))[\s\S]*$/i, "").replace(/^(?:a|an|the|my)\s+/i, "").trim()
+      ? topicM[1]
+          .replace(/\s+(?:and|then)\s+(?:add|save|put|upload|export|store|send)\b[\s\S]*$/i, "")
+          .replace(/\s+(?:with|having|containing)\s+(?:around\s+|about\s+)?\d+\s+(?:slides?|folien|pages?)\b[\s\S]*$/i, "")
+          .replace(/\s+(?:in|into|on|to)\s+(?:my\s+)?(?:google\s+drive|drive|google\s+(?:doc|sheet|slide)s?)\b[\s\S]*$/i, "")
+          .replace(/^(?:a|an|the|my)\s+/i, "")
+          .replace(/[?.!,;:]+$/g, "")
+          .trim()
       : "";
 
     const explicitBody = bodyM ? bodyM[1].trim() : "";
@@ -978,6 +1205,7 @@ export function detectDriveIntent(rawText) {
       action: "write",
       task: "write",
       targetType,
+      slideCount,
       title: titleM ? titleM[1].trim() : "",
       content: explicitBody,
       freshTopic,

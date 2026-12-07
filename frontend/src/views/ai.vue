@@ -3,7 +3,7 @@ import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { RouterLink } from 'vue-router'
 import lemaiLogo from '../assets/lemai-logo.png'
 import gdriveLogo from '../assets/google-drive-logo.svg'
-import { fetchTopicResearchForQuiz, lookupOnlineFacts, tryFetchWeather, trySolveExactReasoning, trySolveMath } from '../lemai/tools.js'
+import { fetchTopicResearchForQuiz, fetchTopicResearchForSlides, lookupOnlineFacts, tryFetchWeather, trySolveExactReasoning, trySolveMath } from '../lemai/tools.js'
 import {
   extractPythonToolCode,
   runSandboxedPython,
@@ -23,6 +23,8 @@ import {
 } from '../lemai/vault_client.js'
 import { analyzeCanvasRequest, applyCanvasPostGuard, enrichCanvasSpecWithFacts } from '../lemai/canvas_helper.js'
 import {
+  buildDocFromResearch,
+  buildSlidesFromResearch,
   connectGoogleDrive,
   deriveDocTitle,
   detectDriveIntent,
@@ -611,9 +613,9 @@ function findLatestSaveableContent(userRequest = '') {
   return { content: '', suggestedTitle: '' }
 }
 
-async function performTypedDriveSave({ targetType = 'doc', name, content, asGoogleDoc = true }) {
+async function performTypedDriveSave({ targetType = 'doc', name, content, asGoogleDoc = true, subtitle = '', slidesData = null }) {
   if (targetType === 'slides') {
-    return saveSlidesToDrive({ name, content })
+    return saveSlidesToDrive({ name, content, subtitle, slidesData })
   }
   if (targetType === 'sheet') {
     return saveSheetToDrive({ name, content })
@@ -626,7 +628,7 @@ async function performTypedDriveSave({ targetType = 'doc', name, content, asGoog
   })
 }
 
-async function handleDriveChatCommand(intent, rawText) {
+async function handleDriveChatCommand(intent, rawText, passedReqId = null) {
   const typeLabel = intent.targetType === 'slides'
     ? 'Google Slides presentation'
     : (intent.targetType === 'sheet' ? 'Google Sheet' : 'Google Doc')
@@ -653,14 +655,20 @@ async function handleDriveChatCommand(intent, rawText) {
       targetType: intent.targetType || 'doc',
       title: intent.title || cleanTopicFromUserPrompt(intent.writePrompt) || '',
       asGoogleDoc: intent.asGoogleDoc !== false,
+      slideCount: intent.slideCount || 0,
     }
     const writeSpec = detectWritingRequest(intent.writePrompt) || {
-      format: intent.targetType === 'slides' ? 'Summary' : (intent.targetType === 'sheet' ? 'Report' : 'Story'),
-      tone: 'Creative',
+      format: intent.targetType === 'slides' ? 'Report' : (intent.targetType === 'sheet' ? 'Report' : 'Story'),
+      tone: 'Informative',
       length: 'Medium',
-      rubric: [],
+      rubric: intent.targetType === 'slides'
+        ? 'Clear Title | ## Slide Section Headings | Concise Factual Bullet Points | Key Takeaways'
+        : 'Clear Structure | Supporting Details | Strong Conclusion',
+      topic: intent.writePrompt,
+      facts: '',
+      ragInfo: null,
     }
-    const myReqId = ++reqCounter
+    const myReqId = passedReqId || ++reqCounter
     currentReqId = myReqId
     generating.value = true
     await runWriterGeneration(intent.writePrompt, myReqId, writeSpec)
@@ -686,14 +694,138 @@ async function handleDriveChatCommand(intent, rawText) {
       return
     }
 
-    const contextual = intent.content ? { content: intent.content, suggestedTitle: '' } : findLatestSaveableContent(rawText)
+    const lowRaw = String(rawText || '').toLowerCase()
+    const refersToPrevious = /\b(above|previous|prior|that|this|it|from\s+(?:our|the)\s+chat|you\s+just\s+wrote|we\s+discussed|hierüber|darüber|daraus|eso|esto)\b/i.test(lowRaw)
+    const contextual = intent.content
+      ? { content: intent.content, suggestedTitle: '' }
+      : findLatestSaveableContent(rawText)
+
     let bodyContent = contextual.content
     let fallbackTopic = contextual.suggestedTitle
+    const cleanFreshTopic = String(intent.freshTopic || '').trim()
+    const topicAlreadyInContext = cleanFreshTopic &&
+      bodyContent &&
+      bodyContent.toLowerCase().includes(cleanFreshTopic.toLowerCase()) &&
+      bodyContent.length >= 180
 
-    // Allow fresh creation of Sheets or Slides directly from topic even in an empty chat!
-    if (!bodyContent && (intent.targetType === 'sheet' || intent.targetType === 'slides') && intent.freshTopic) {
-      bodyContent = intent.freshTopic
-      fallbackTopic = intent.title || intent.freshTopic
+    // Prefer fresh topic research over unrelated older chat turns when user asks for "Google Slides/Doc/Sheet about <topic>"
+    const isFreshTopicRequest = !intent.content && Boolean(cleanFreshTopic) && (!bodyContent || (!refersToPrevious && !topicAlreadyInContext))
+    if (isFreshTopicRequest) {
+      bodyContent = ''
+      fallbackTopic = intent.title || cleanFreshTopic
+    }
+
+    if (!bodyContent && cleanFreshTopic && intent.targetType === 'sheet') {
+      bodyContent = cleanFreshTopic
+      fallbackTopic = intent.title || cleanFreshTopic
+    }
+
+    if (!bodyContent && cleanFreshTopic && (intent.targetType === 'slides' || intent.targetType === 'doc')) {
+      const docName = intent.title || cleanFreshTopic
+      const statusIdx = messages.value.push({
+        id: ++reqCounter,
+        role: 'assistant',
+        text: knobRag.value
+          ? `Researching "${cleanFreshTopic}" to build a fact-packed ${typeLabel}...`
+          : `Generating "${docName}" for ${typeLabel}...`,
+        meta: `Google Drive • Preparing ${typeLabel}`,
+        streaming: true,
+        copied: false,
+      }) - 1
+      scrollToBottom()
+
+      let research = null
+      if (knobRag.value) {
+        try {
+          research = await fetchTopicResearchForSlides(cleanFreshTopic, rawText)
+        } catch {
+          research = null
+        }
+      }
+
+      const hasRichResearch = Boolean(
+        research && (
+          ((research.leadSentences?.length || 0) + (research.sections?.length || 0)) >= 2 ||
+          String(research.text || '').length >= 250
+        )
+      )
+
+      if (hasRichResearch) {
+        try {
+          let slidesData = null
+          let previewBody = ''
+          if (intent.targetType === 'slides') {
+            slidesData = buildSlidesFromResearch(docName, research, intent.slideCount || 0)
+            previewBody = slidesData.markdown
+          } else {
+            previewBody = buildDocFromResearch(docName, research)
+          }
+
+          if (messages.value[statusIdx]) {
+            messages.value[statusIdx].text = `Creating ${typeLabel} "${docName}" in Google Drive...`
+            messages.value[statusIdx].ragInfo = {
+              query: research.title || cleanFreshTopic,
+              sources: research.sources || (research.url ? [{ title: research.title, url: research.url }] : []),
+            }
+          }
+
+          const saved = await performTypedDriveSave({
+            targetType: intent.targetType,
+            name: docName,
+            content: previewBody,
+            asGoogleDoc: intent.asGoogleDoc !== false,
+            subtitle: slidesData?.subtitle || '',
+            slidesData,
+          })
+
+          messages.value[statusIdx].streaming = false
+          const slidesNote = saved.slideCount ? ` (${saved.slideCount} slides)` : ''
+          const fullReply = `Created ${typeLabel} "${saved.name}"${slidesNote} in your Google Drive (${driveSession.value?.email || 'connected account'})!\n\n${previewBody}`
+          messages.value[statusIdx].text = fullReply
+          messages.value[statusIdx].meta = `Google Drive • Created ${typeLabel}`
+          messages.value[statusIdx].driveSavedUrl = saved.webViewLink
+          messages.value[statusIdx].driveSavedName = saved.name
+          chatHistory.push({ role: 'Assistant', text: fullReply })
+          persistCurrentChat()
+        } catch (err) {
+          messages.value[statusIdx].streaming = false
+          messages.value[statusIdx].text = formatDriveError(err)
+          messages.value[statusIdx].meta = 'Google Drive • Error'
+          driveSession.value = loadDriveSession()
+        }
+        scrollToBottom()
+        return
+      }
+
+      // Research unavailable or Web Search disabled -> fall back to neural LemAI Writer and auto-save!
+      messages.value.splice(statusIdx, 1)
+      pendingDriveSaveSpec = {
+        targetType: intent.targetType,
+        title: docName,
+        asGoogleDoc: intent.asGoogleDoc !== false,
+        slideCount: intent.slideCount || 0,
+      }
+      const writerPrompt = intent.targetType === 'slides'
+        ? `Write a ${intent.slideCount ? `${intent.slideCount}-slide ` : ''}presentation outline with factual bullet points about ${cleanFreshTopic}`
+        : `Write a detailed, well-structured guide about ${cleanFreshTopic}`
+      const fallbackWriteSpec = {
+        format: 'Report',
+        tone: 'Informative',
+        length: 'Medium',
+        rubric: intent.targetType === 'slides'
+          ? 'Clear Slide Titles with ## Headings | 3-4 Specific Factual Bullets per Slide | Key Takeaways Slide'
+          : 'Clear Introduction | Structured ## Sections | Key Facts & Examples | Summary',
+        topic: intent.targetType === 'slides'
+          ? `Structured ${intent.slideCount ? `${intent.slideCount}-slide ` : ''}presentation deck about ${cleanFreshTopic}. Format each slide with "## Slide Heading" followed by 3-4 concise factual "- bullet" points.`
+          : `Well-structured document about ${cleanFreshTopic} with clear ## headings and informative sections.`,
+        facts: '',
+        ragInfo: null,
+      }
+      const myReqId = passedReqId || ++reqCounter
+      currentReqId = myReqId
+      generating.value = true
+      await runWriterGeneration(writerPrompt, myReqId, fallbackWriteSpec)
+      return
     }
 
     if (!bodyContent) {
@@ -1639,7 +1771,7 @@ async function sendMessage(overrideText = null) {
 
   // Route 0: Real Google Drive Integration (list / search / read / summarize / save to Google Drive)
   if (driveIntent) {
-    await handleDriveChatCommand(driveIntent, rawText)
+    await handleDriveChatCommand(driveIntent, rawText, myReqId)
     return
   }
 
@@ -2072,7 +2204,8 @@ onMounted(() => {
             if (m) {
               m.driveSavedUrl = saved.webViewLink
               m.driveSavedName = saved.name
-              m.meta = `${m.meta || activeModel.value.name} • Saved to Google Drive`
+              const slidesNote = saved.slideCount ? ` (${saved.slideCount} slides)` : ''
+              m.meta = `${m.meta || activeModel.value.name} • Saved to Google Drive${slidesNote}`
             }
           }).catch((err) => {
             messages.value.push({
@@ -3231,7 +3364,7 @@ onUnmounted(() => {
   line-height: 1.2;
 }
 
-.lemai-root :focus-visible {
+.lemai-root :is(button, a, select, summary):focus-visible {
   outline: 2px solid rgba(16, 185, 129, 0.72) !important;
   outline-offset: 2px !important;
 }
@@ -4349,6 +4482,11 @@ onUnmounted(() => {
   box-shadow: 0 0 48px rgba(18, 160, 72, 0.42), 0 10px 30px rgba(0, 0, 0, 0.72);
 }
 
+.lemai-root[data-lemai-theme="light"] .composer-pill:focus-within {
+  border-color: rgba(16, 185, 129, 0.45);
+  box-shadow: 0 0 34px rgba(16, 185, 129, 0.22), 0 8px 24px rgba(16, 40, 26, 0.12);
+}
+
 .plus-btn {
   width: 38px;
   height: 38px;
@@ -4417,6 +4555,16 @@ onUnmounted(() => {
   max-height: 180px;
   min-height: 36px !important;
   height: 36px;
+}
+
+.composer-input:focus,
+.composer-input:focus-visible,
+.writer-editor:focus,
+.writer-editor:focus-visible,
+.canvas-code-editor:focus,
+.canvas-code-editor:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
 }
 .composer-input::-webkit-scrollbar { display: none; }
 .composer-input::placeholder { color: #9c9b9f; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

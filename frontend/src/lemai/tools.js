@@ -1117,30 +1117,145 @@ async function fetchDeepWebResults(query, fullQuestion, maxChars, signal, lang =
   };
 }
 
-export async function fetchTopicResearchForQuiz(topic) {
-  const clean = normalizeEntityToken(String(topic || "").trim());
+function normalizeTopicForWiki(topic) {
+  return normalizeEntityToken(String(topic || "").trim())
+    .replace(/\b(?:with|of|around|about|roughly)?\s*\d+\s*slides?\b/gi, "")
+    .replace(/\b(?:google\s+slides?|slide\s*deck|presentation|powerpoint|google\s+doc(?:ument)?|spreadsheet|csv)\b/gi, "")
+    .replace(/\b(?:for\s+(?:a|an|my)?\s*(?:school|class|work|college|university|exam|study)?\s*(?:project|assignment|report|talk|deck)?)\b/gi, "")
+    .replace(/\b(?:in|into|on|to)\s+(?:my\s+)?(?:google\s+drive|drive)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .replace(/[?.!,;:]+$/g, "")
+    .trim();
+}
+
+function cleanWikiSentenceText(raw) {
+  let s = String(raw || "")
+    .replace(/\[[^\]]{1,24}\]/g, " ")
+    .replace(/\(\s*(?:listen|pronunciation|\/[^)]{1,45}\/)[^)]*\)/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return s;
+}
+
+function splitCleanWikiSentences(text) {
+  const safe = cleanWikiSentenceText(text)
+    .replace(/\b(U\.S|U\.K|E\.U|Dr|Mr|Mrs|Ms|Prof|St|No|vs|ca|approx|e\.g|i\.e|Jan|Feb|Mar|Apr|Aug|Sept|Oct|Nov|Dec)\./g, "$1\u0001")
+    .replace(/(\d)\.(\d)/g, "$1\u0002$2");
+  return safe
+    .split(/(?<=[.!?])\s+(?=[A-ZÄÖÜÑ"“(0-9])/)
+    .map((s) => s.replace(/\u0001/g, ".").replace(/\u0002/g, ".").trim())
+    .filter((s) => s.length >= 24 && /[a-zA-ZäöüßÄÖÜáéíóúñÁÉÍÓÚÑ]{3}/.test(s));
+}
+
+const WIKI_SKIP_SECTION_RE = /^(?:see also|references|external links|further reading|notes|bibliography|sources|gallery|citations|works cited|explanatory notes|siehe auch|einzelnachweise|weblinks|literatur|anmerkungen|véase también|referencias|enlaces externos|bibliografía|notas)$/i;
+
+function parseWikiStructuredSections(extract) {
+  const raw = String(extract || "").trim();
+  if (!raw) return { leadSentences: [], sections: [] };
+  const lines = raw.split(/\r?\n/);
+  let currentHeading = "";
+  let currentLevel = 0;
+  let currentLines = [];
+  const rawBlocks = [];
+
+  for (const line of lines) {
+    const hM = line.match(/^(=+)\s*([^=].*?)\s*=+\s*$/);
+    if (hM) {
+      rawBlocks.push({ heading: currentHeading, level: currentLevel, text: currentLines.join("\n").trim() });
+      currentLevel = hM[1].length;
+      currentHeading = hM[2].trim();
+      currentLines = [];
+    } else {
+      currentLines.push(line);
+    }
+  }
+  rawBlocks.push({ heading: currentHeading, level: currentLevel, text: currentLines.join("\n").trim() });
+
+  const leadSentences = [];
+  const sections = [];
+  let activeParent = null;
+  let currentH2Title = "";
+
+  for (const blk of rawBlocks) {
+    if (!blk.heading) {
+      if (!blk.text) continue;
+      const paras = blk.text.split(/\n{2,}/).filter(Boolean);
+      for (const p of paras) {
+        leadSentences.push(...splitCleanWikiSentences(p));
+      }
+      continue;
+    }
+    if (WIKI_SKIP_SECTION_RE.test(blk.heading)) {
+      if (blk.level <= 2) {
+        activeParent = null;
+        currentH2Title = "";
+      }
+      continue;
+    }
+    if (blk.level <= 2) {
+      currentH2Title = blk.heading;
+      activeParent = null;
+    }
+    if (!blk.text) continue;
+
+    const sents = [];
+    for (const p of blk.text.split(/\n{2,}/).filter(Boolean)) {
+      sents.push(...splitCleanWikiSentences(p));
+    }
+    if (!sents.length) continue;
+
+    if (blk.level <= 2) {
+      activeParent = { heading: blk.heading, group: blk.heading, sentences: sents };
+      sections.push(activeParent);
+    } else if (activeParent && activeParent.sentences.length < 3) {
+      const prefix = `${blk.heading}: `;
+      for (const s of sents.slice(0, 3)) {
+        activeParent.sentences.push(s.length + prefix.length <= 185 ? prefix + s : s);
+      }
+    } else {
+      const subHeading = currentH2Title && currentH2Title.length + blk.heading.length <= 48 && blk.heading.toLowerCase() !== currentH2Title.toLowerCase()
+        ? `${currentH2Title}: ${blk.heading}`
+        : blk.heading;
+      sections.push({ heading: subHeading, group: currentH2Title || blk.heading, sentences: sents });
+    }
+  }
+  return { leadSentences, sections };
+}
+
+export async function fetchTopicResearchForQuiz(topic, hintText = "") {
+  const clean = normalizeTopicForWiki(topic);
   if (clean.length < 2) return null;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 7500);
+  const timer = setTimeout(() => ctrl.abort(), 8500);
   try {
+    const preferredLang = detectQueryLanguage(hintText || topic);
+    const langs = preferredLang !== "en" ? [preferredLang, "en"] : ["en"];
     const candidates = buildSearchCandidates(clean, clean);
     let hits = [];
-    for (const cand of candidates) {
-      const sUrl = `https://en.wikipedia.org/w/api.php?` + new URLSearchParams({
-        action: "query", list: "search", srsearch: cand, srlimit: "3", format: "json", origin: "*",
-      });
-      const sRes = await fetch(sUrl, { signal: ctrl.signal });
-      if (!sRes.ok) continue;
-      const sData = await sRes.json();
-      if (sData?.query?.search?.length) {
-        hits = sData.query.search;
-        break;
+    let matchedLang = "en";
+
+    for (const lang of langs) {
+      for (const cand of candidates) {
+        const sUrl = `https://${lang}.wikipedia.org/w/api.php?` + new URLSearchParams({
+          action: "query", list: "search", srsearch: cand, srlimit: "3", format: "json", origin: "*",
+        });
+        const sRes = await fetch(sUrl, { signal: ctrl.signal });
+        if (!sRes.ok) continue;
+        const sData = await sRes.json();
+        if (sData?.query?.search?.length) {
+          hits = sData.query.search;
+          matchedLang = lang;
+          break;
+        }
       }
+      if (hits.length) break;
     }
     if (!hits.length) return null;
+
     const title = hits[0].title;
-    const eUrl = `https://en.wikipedia.org/w/api.php?` + new URLSearchParams({
-      action: "query", prop: "extracts", explaintext: "1", exchars: "12000", redirects: "1",
+    // Omit exchars because MediaWiki TextExtracts caps exchars at 1200; full explaintext gives all sections
+    const eUrl = `https://${matchedLang}.wikipedia.org/w/api.php?` + new URLSearchParams({
+      action: "query", prop: "extracts", explaintext: "1", exsectionformat: "wiki", redirects: "1",
       titles: title, format: "json", origin: "*",
     });
     const eRes = await fetch(eUrl, { signal: ctrl.signal });
@@ -1148,13 +1263,18 @@ export async function fetchTopicResearchForQuiz(topic) {
     const eData = await eRes.json();
     const page = Object.values(eData?.query?.pages || {}).find((p) => p?.extract);
     if (!page?.extract) return null;
+
+    const parsed = parseWikiStructuredSections(page.extract);
     return {
       title,
-      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, "_"))}`,
-      text: page.extract,
+      lang: matchedLang,
+      url: `https://${matchedLang}.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, "_"))}`,
+      text: page.extract.slice(0, 28000),
+      leadSentences: parsed.leadSentences,
+      sections: parsed.sections,
       sources: hits.slice(0, 3).map((h) => ({
         title: h.title,
-        url: `https://en.wikipedia.org/wiki/${encodeURIComponent(h.title.replace(/ /g, "_"))}`,
+        url: `https://${matchedLang}.wikipedia.org/wiki/${encodeURIComponent(h.title.replace(/ /g, "_"))}`,
         snippet: stripHtmlTags(h.snippet || "").slice(0, 140),
       })),
     };
@@ -1163,6 +1283,10 @@ export async function fetchTopicResearchForQuiz(topic) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function fetchTopicResearchForSlides(topic, hintText = "") {
+  return fetchTopicResearchForQuiz(topic, hintText);
 }
 
 export async function lookupOnlineFacts(question, lastTopic = "", maxChars = 640) {
