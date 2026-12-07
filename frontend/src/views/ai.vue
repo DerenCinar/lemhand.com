@@ -24,6 +24,7 @@ import {
 import { analyzeCanvasRequest, applyCanvasPostGuard, enrichCanvasSpecWithFacts } from '../lemai/canvas_helper.js'
 import {
   connectGoogleDrive,
+  deriveDocTitle,
   detectDriveIntent,
   disconnectGoogleDrive,
   findDriveMatches,
@@ -543,8 +544,64 @@ async function selectDriveChip(msg, df) {
   await attachDriveFile(df)
 }
 
+let pendingDriveSaveSpec = null
+
+function findLatestSaveableContent() {
+  // Check the most recent real assistant reply (skip Drive status/error/permission notices)
+  const lastContentBot = [...messages.value].reverse().find((m) => {
+    if (m.role !== 'assistant' || !m.text || m.streaming) return false
+    if (m.driveAction) return false
+    if ((m.meta || '').startsWith('Google Drive')) return false
+    if ((m.meta || '').includes('Permission Required')) return false
+    const txt = m.text.trim()
+    if (txt.length < 20) return false
+    return true
+  })
+  const wDoc = writerDoc.value.trim()
+  // Prefer Writer doc if it's longer / matches the latest written story/essay, else the latest assistant reply
+  if (wDoc && (!lastContentBot || wDoc.length >= lastContentBot.text.trim().length * 0.7 || lastContentBot.studioLink === 'writer')) {
+    return wDoc
+  }
+  return lastContentBot ? lastContentBot.text.trim() : ''
+}
+
 async function handleDriveChatCommand(intent, rawText) {
-  // 1. Write / Save to Google Drive
+  // 1a. Combined 1-step "Write a story about X and add/save it to Google Drive"
+  if (intent.action === 'write_and_save') {
+    if (!permGDriveWrite.value) {
+      const txt = 'Google Drive Write access is currently disabled in Permissions. Open Permissions in the top-right corner, enable Google Drive — Write, and connect your Google account.'
+      messages.value.push({ id: ++reqCounter, role: 'assistant', text: txt, meta: 'Google Drive • Permission Required', driveAction: 'connect-write', streaming: false, copied: false })
+      chatHistory.push({ role: 'Assistant', text: txt })
+      persistCurrentChat()
+      scrollToBottom()
+      return
+    }
+    if (!driveConnected.value || !driveHasWrite.value) {
+      const txt = 'Connect your Google Drive account with Write access first, then I will write it and save it straight to your Google Drive.'
+      messages.value.push({ id: ++reqCounter, role: 'assistant', text: txt, meta: 'Google Drive • Sign-In Required', driveAction: 'connect-write', streaming: false, copied: false })
+      chatHistory.push({ role: 'Assistant', text: txt })
+      persistCurrentChat()
+      scrollToBottom()
+      return
+    }
+    pendingDriveSaveSpec = {
+      title: intent.title || '',
+      asGoogleDoc: intent.asGoogleDoc !== false,
+    }
+    const writeSpec = detectWritingRequest(intent.writePrompt) || {
+      format: 'Story',
+      tone: 'Creative',
+      length: 'Medium',
+      rubric: [],
+    }
+    const myReqId = ++reqCounter
+    currentReqId = myReqId
+    generating.value = true
+    await runWriterGeneration(intent.writePrompt, myReqId, writeSpec)
+    return
+  }
+
+  // 1b. Write / Add / Save to Google Drive
   if (intent.action === 'write') {
     if (!permGDriveWrite.value) {
       const txt = 'Google Drive Write access is currently disabled in Permissions. Open Permissions in the top-right corner, enable Google Drive — Write, and connect your Google account.'
@@ -562,9 +619,16 @@ async function handleDriveChatCommand(intent, rawText) {
       scrollToBottom()
       return
     }
-    const lastBot = [...messages.value].reverse().find((m) => m.role === 'assistant' && m.text && !m.driveAction)
-    const bodyContent = intent.content || writerDoc.value.trim() || lastBot?.text || rawText
-    const docName = intent.title || `LemAI Document ${new Date().toISOString().slice(0, 10)}`
+    const bodyContent = intent.content || findLatestSaveableContent()
+    if (!bodyContent) {
+      const txt = 'There is no story, essay, or reply in this chat yet to save to Google Drive. Ask me to write one first — or say "Create a Google Doc called My Notes saying ...".'
+      messages.value.push({ id: ++reqCounter, role: 'assistant', text: txt, meta: 'Google Drive • Nothing to Save', streaming: false, copied: false })
+      chatHistory.push({ role: 'Assistant', text: txt })
+      persistCurrentChat()
+      scrollToBottom()
+      return
+    }
+    const docName = intent.title || deriveDocTitle(bodyContent)
     const idx = messages.value.push({
       id: ++reqCounter,
       role: 'assistant',
@@ -1867,6 +1931,9 @@ onMounted(() => {
         activeWriterPrefix = ''
         activeWriterSpec = null
         writerDoc.value = finalDoc
+        const autoSaveSpec = pendingDriveSaveSpec
+        pendingDriveSaveSpec = null
+        const targetMsgIdx = activeMsgIdx
         if (writerInlineMode) {
           writerInlineMode = false
           finishGeneration(finalDoc || '(stopped)', msg.tokens, msg.tokPerSec)
@@ -1878,6 +1945,32 @@ onMounted(() => {
             ? 'Stopped Writer generation.'
             : `Drafted your ${writerFormat.value.toLowerCase()} (${writerWordCount.value} words)${rubNote} in the Writer pane on the right! You can edit it directly, tweak the rubric, or download it.`
           finishGeneration(summary, msg.tokens, msg.tokPerSec)
+        }
+        if (autoSaveSpec && !msg.stopped && finalDoc) {
+          const docName = autoSaveSpec.title || deriveDocTitle(finalDoc)
+          saveToDrive({
+            name: docName,
+            content: finalDoc,
+            mimeType: autoSaveSpec.asGoogleDoc ? 'text/html' : 'text/plain',
+            convertToGoogleDoc: autoSaveSpec.asGoogleDoc,
+          }).then((saved) => {
+            const m = messages.value[targetMsgIdx]
+            if (m) {
+              m.driveSavedUrl = saved.webViewLink
+              m.driveSavedName = saved.name
+              m.meta = `${m.meta || activeModel.value.name} • Saved to Google Drive`
+            }
+          }).catch((err) => {
+            messages.value.push({
+              id: ++reqCounter,
+              role: 'assistant',
+              text: formatDriveError(err),
+              meta: 'Google Drive • Save Error',
+              streaming: false,
+              copied: false,
+            })
+            scrollToBottom()
+          })
         }
       }
       return

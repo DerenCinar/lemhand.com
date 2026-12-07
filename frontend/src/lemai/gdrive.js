@@ -584,6 +584,20 @@ function detectDriveSubTask(low) {
   return "read";
 }
 
+export function deriveDocTitle(content, fallback = "") {
+  const txt = String(content || "").trim();
+  if (!txt) return fallback || `LemAI Document ${new Date().toISOString().slice(0, 10)}`;
+  const h1 = txt.match(/^#{1,3}\s+([^\n]{2,80})/m);
+  if (h1) return h1[1].replace(/[*_`]+/g, "").trim().slice(0, 72);
+  const subj = txt.match(/^Subject:\s*([^\n]{2,80})/im);
+  if (subj) return subj[1].trim().slice(0, 72);
+  const firstLine = txt.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length >= 3);
+  if (firstLine && firstLine.length <= 68 && !/[.!?]$/.test(firstLine)) {
+    return firstLine.replace(/[*_#`]+/g, "").trim().slice(0, 68);
+  }
+  return fallback || `LemAI Document ${new Date().toISOString().slice(0, 10)}`;
+}
+
 // Natural-language Google Drive intent detector for LemAI chat
 export function detectDriveIntent(rawText) {
   const t = String(rawText || "").trim();
@@ -595,24 +609,41 @@ export function detectDriveIntent(rawText) {
     return null;
   }
 
-  // 1. Write / Save / Export / Create Google Doc intent (exclude "create a quiz from my Google Drive")
+  // 1. Write / Add / Save / Put / Export / Create Google Doc intent (exclude "create a quiz from my Google Drive")
   const isQuizReq = /\b(quiz|flashcard|test\s+me)\b/i.test(low);
   const isSaveAction =
     !isQuizReq &&
     (
-      /\b(save|upload|export|store|put|speicher)\b[\s\S]*\b(google\s+drive|gdrive|my\s+drive|google\s+doc)/i.test(low) ||
+      /\b(save|add|put|upload|export|store|send|move|copy|speicher|füge)\b[\s\S]*\b(google\s+drive|gdrive|my\s+drive|google\s+doc)/i.test(low) ||
       /\b(create|make|write|new|erstell)\s+(?:a\s+|an\s+|new\s+)?(?:google\s+doc(?:ument)?|file\s+(?:in|on|to)\s+(?:my\s+)?(?:google\s+drive|drive))/i.test(low)
     );
   if (isSaveAction) {
     const titleM =
-      t.match(/(?:called|named|titled|as|namens)\s+["'“]?([^"'”\n.,;!?]{2,80})["'”]?/i) ||
-      t.match(/["“]([^"”]{2,80})["”]/);
-    const bodyM = t.match(/\b(?:with(?:\s+the\s+content|\s+text)?|saying|containing|about)\s*[:\-]?\s*([\s\S]+)$/i);
+      t.match(/\b(?:called|named|titled|as|namens)\s+["'“‘]([^"'”’\n]{2,80})["'”’]/i) ||
+      t.match(/\b(?:called|named|titled|as|namens)\s+([^,\n?!.]{2,60}?)(?=\s+(?:to|in|on|with|saying|containing|and)\b|[.,?!]|$)/i);
+    // Only treat explicit inline body markers as literal content (NEVER grab "about ..." or the user's command!)
+    const bodyM = t.match(/\b(?:with\s+(?:the\s+)?(?:content|text|body)|saying|containing)\s*[:\-]?\s*["'“]?([\s\S]+?)["'”]?$/i);
+
+    // Detect combined 1-step prompt: "Write a story about a robot and add/save it to Google Drive"
+    const combinedM = t.match(
+      /^((?:write|draft|compose|create)\s+(?:me\s+)?(?:a|an)?\s*(?:short\s+|long\s+)?(?:story|essay|poem|report|email|letter|article|paragraph|summary)\b[\s\S]*?)\s+(?:and|then)\s+(?:add|save|put|upload|export|store|send)\b/i
+    );
+    if (combinedM && !bodyM) {
+      return {
+        action: "write_and_save",
+        task: "write_and_save",
+        writePrompt: combinedM[1].trim(),
+        title: titleM ? titleM[1].trim() : "",
+        asGoogleDoc: /\bgoogle\s+doc/i.test(low) || !/\.(txt|md|html|csv|json)\b/i.test(low),
+      };
+    }
+
+    const explicitBody = bodyM ? bodyM[1].trim() : "";
     return {
       action: "write",
       task: "write",
       title: titleM ? titleM[1].trim() : "",
-      content: bodyM ? bodyM[1].trim() : "",
+      content: explicitBody,
       asGoogleDoc: /\bgoogle\s+doc/i.test(low) || !/\.(txt|md|html|csv|json)\b/i.test(low),
     };
   }

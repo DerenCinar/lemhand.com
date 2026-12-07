@@ -75,6 +75,11 @@ function shouldSkipSearch(question) {
     return true;
   }
 
+  // 2b. Google Drive / Google Doc commands (handled by gdrive.js — never search Wikipedia for "story"!)
+  if (/\b(google\s+drive|gdrive|google\s+doc(?:s|ument)?)\b/i.test(q) && !EXPLICIT_LOOKUP_RE.test(q)) {
+    return true;
+  }
+
   // 3. Capability questions ("Can you do my taxes?", "Can you send an email?", "Can you help me study?")
   // Skip web search UNLESS the user explicitly asks to search/look up a fact!
   if (CAPABILITY_OR_PERSONAL_RE.test(q) && !EXPLICIT_LOOKUP_RE.test(q)) {
