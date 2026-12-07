@@ -34,6 +34,8 @@ import {
   listDriveFiles,
   loadDriveSession,
   readDriveFile,
+  saveSheetToDrive,
+  saveSlidesToDrive,
   saveToDrive,
   setSavedGoogleClientId,
 } from '../lemai/gdrive.js'
@@ -163,6 +165,7 @@ const models = MODEL_CATALOG
 const activeModel = ref(models.find((m) => m.id === 'lemai-1-5-mini') || models[0])
 const modelReady = ref(false)
 const loadVisible = ref(true)
+const loadError = ref(false)
 const loadText = ref('Preparing LemAI...')
 const loadPct = ref(4)
 const footStatus = ref('LemAI is a custom AI by LemHand and can make mistakes.')
@@ -544,29 +547,91 @@ async function selectDriveChip(msg, df) {
   await attachDriveFile(df)
 }
 
+function safeHref(url) {
+  try {
+    const parsed = new URL(String(url || ''), window.location.origin)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : '#'
+  } catch {
+    return '#'
+  }
+}
+
 let pendingDriveSaveSpec = null
 
-function findLatestSaveableContent() {
-  // Check the most recent real assistant reply (skip Drive status/error/permission notices)
-  const lastContentBot = [...messages.value].reverse().find((m) => {
-    if (m.role !== 'assistant' || !m.text || m.streaming) return false
-    if (m.driveAction) return false
-    if ((m.meta || '').startsWith('Google Drive')) return false
-    if ((m.meta || '').includes('Permission Required')) return false
+function cleanTopicFromUserPrompt(userText) {
+  return String(userText || '')
+    .replace(/^(?:can\s+you\s+|please\s+)?(?:write|create|make|draft|explain|plan|give\s+me|help\s+me\s+(?:with|plan))\s+(?:a|an|the|my|me)?\s*(?:short\s+|long\s+)?(?:story|essay|poem|report|email|budget|schedule|table|outline|slides?|presentation)?\s*(?:about|on|for)?\s*/i, '')
+    .replace(/[?!.]+$/g, '')
+    .trim()
+    .slice(0, 64)
+}
+
+function findLatestSaveableContent(userRequest = '') {
+  const candidates = []
+  for (let i = messages.value.length - 1; i >= 0; i--) {
+    const m = messages.value[i]
+    if (m.role !== 'assistant' || !m.text || m.streaming) continue
+    if (m.driveAction) continue
+    if ((m.meta || '').startsWith('Google Drive')) continue
+    if ((m.meta || '').includes('Permission Required')) continue
     const txt = m.text.trim()
-    if (txt.length < 20) return false
-    return true
-  })
-  const wDoc = writerDoc.value.trim()
-  // Prefer Writer doc if it's longer / matches the latest written story/essay, else the latest assistant reply
-  if (wDoc && (!lastContentBot || wDoc.length >= lastContentBot.text.trim().length * 0.7 || lastContentBot.studioLink === 'writer')) {
-    return wDoc
+    if (txt.length < 20) continue
+    // Find preceding user message for title fallback
+    let prevUser = ''
+    for (let j = i - 1; j >= 0; j--) {
+      if (messages.value[j].role === 'user') {
+        prevUser = messages.value[j].text || ''
+        break
+      }
+    }
+    candidates.push({ msg: m, text: txt, prevUser })
   }
-  return lastContentBot ? lastContentBot.text.trim() : ''
+
+  let chosen = candidates[0] || null
+  const reqLow = String(userRequest || '').toLowerCase()
+  if (candidates.length > 1) {
+    if (/\b(table|budget|numbers|csv|data|schedule|spreadsheet|sheet)\b/.test(reqLow)) {
+      chosen = candidates.find((c) => /\|[\s\S]*\||:\s*\$?\d/.test(c.text)) || chosen
+    } else if (/\b(outline|slides?|presentation|deck)\b/.test(reqLow)) {
+      chosen = candidates.find((c) => /^##\s+/m.test(c.text) || /slide\s+\d+/i.test(c.text)) || chosen
+    } else if (/\b(story|essay|poem|report|article|draft)\b/.test(reqLow)) {
+      chosen = candidates.find((c) => c.msg.studioLink === 'writer' || c.text.length >= 160) || chosen
+    }
+  }
+
+  const wDoc = writerDoc.value.trim()
+  if (wDoc && (!chosen || chosen.msg.studioLink === 'writer' || wDoc.length > chosen.text.length * 1.15)) {
+    const topicHint = cleanTopicFromUserPrompt(chosen?.prevUser || '')
+    return { content: wDoc, suggestedTitle: deriveDocTitle(wDoc, topicHint) }
+  }
+  if (chosen) {
+    const topicHint = cleanTopicFromUserPrompt(chosen.prevUser)
+    return { content: chosen.text, suggestedTitle: deriveDocTitle(chosen.text, topicHint) }
+  }
+  return { content: '', suggestedTitle: '' }
+}
+
+async function performTypedDriveSave({ targetType = 'doc', name, content, asGoogleDoc = true }) {
+  if (targetType === 'slides') {
+    return saveSlidesToDrive({ name, content })
+  }
+  if (targetType === 'sheet') {
+    return saveSheetToDrive({ name, content })
+  }
+  return saveToDrive({
+    name,
+    content,
+    mimeType: asGoogleDoc ? 'text/html' : 'text/plain',
+    convertToGoogleDoc: asGoogleDoc,
+  })
 }
 
 async function handleDriveChatCommand(intent, rawText) {
-  // 1a. Combined 1-step "Write a story about X and add/save it to Google Drive"
+  const typeLabel = intent.targetType === 'slides'
+    ? 'Google Slides presentation'
+    : (intent.targetType === 'sheet' ? 'Google Sheet' : 'Google Doc')
+
+  // 1a. Combined 1-step "Write a story about X and add/save it to Google Drive" (or Sheet/Slides)
   if (intent.action === 'write_and_save') {
     if (!permGDriveWrite.value) {
       const txt = 'Google Drive Write access is currently disabled in Permissions. Open Permissions in the top-right corner, enable Google Drive — Write, and connect your Google account.'
@@ -577,7 +642,7 @@ async function handleDriveChatCommand(intent, rawText) {
       return
     }
     if (!driveConnected.value || !driveHasWrite.value) {
-      const txt = 'Connect your Google Drive account with Write access first, then I will write it and save it straight to your Google Drive.'
+      const txt = `Connect your Google Drive account with Write access first, then I will generate it and save it straight as a ${typeLabel}.`
       messages.value.push({ id: ++reqCounter, role: 'assistant', text: txt, meta: 'Google Drive • Sign-In Required', driveAction: 'connect-write', streaming: false, copied: false })
       chatHistory.push({ role: 'Assistant', text: txt })
       persistCurrentChat()
@@ -585,11 +650,12 @@ async function handleDriveChatCommand(intent, rawText) {
       return
     }
     pendingDriveSaveSpec = {
-      title: intent.title || '',
+      targetType: intent.targetType || 'doc',
+      title: intent.title || cleanTopicFromUserPrompt(intent.writePrompt) || '',
       asGoogleDoc: intent.asGoogleDoc !== false,
     }
     const writeSpec = detectWritingRequest(intent.writePrompt) || {
-      format: 'Story',
+      format: intent.targetType === 'slides' ? 'Summary' : (intent.targetType === 'sheet' ? 'Report' : 'Story'),
       tone: 'Creative',
       length: 'Medium',
       rubric: [],
@@ -601,7 +667,7 @@ async function handleDriveChatCommand(intent, rawText) {
     return
   }
 
-  // 1b. Write / Add / Save to Google Drive
+  // 1b. Write / Add / Save / Create Google Doc, Sheet, or Slides
   if (intent.action === 'write') {
     if (!permGDriveWrite.value) {
       const txt = 'Google Drive Write access is currently disabled in Permissions. Open Permissions in the top-right corner, enable Google Drive — Write, and connect your Google account.'
@@ -612,42 +678,54 @@ async function handleDriveChatCommand(intent, rawText) {
       return
     }
     if (!driveConnected.value || !driveHasWrite.value) {
-      const txt = 'Connect your Google Drive account with Write access first to save files or create Google Docs.'
+      const txt = `Connect your Google Drive account with Write access first to create a ${typeLabel}.`
       messages.value.push({ id: ++reqCounter, role: 'assistant', text: txt, meta: 'Google Drive • Sign-In Required', driveAction: 'connect-write', streaming: false, copied: false })
       chatHistory.push({ role: 'Assistant', text: txt })
       persistCurrentChat()
       scrollToBottom()
       return
     }
-    const bodyContent = intent.content || findLatestSaveableContent()
+
+    const contextual = intent.content ? { content: intent.content, suggestedTitle: '' } : findLatestSaveableContent(rawText)
+    let bodyContent = contextual.content
+    let fallbackTopic = contextual.suggestedTitle
+
+    // Allow fresh creation of Sheets or Slides directly from topic even in an empty chat!
+    if (!bodyContent && (intent.targetType === 'sheet' || intent.targetType === 'slides') && intent.freshTopic) {
+      bodyContent = intent.freshTopic
+      fallbackTopic = intent.title || intent.freshTopic
+    }
+
     if (!bodyContent) {
-      const txt = 'There is no story, essay, or reply in this chat yet to save to Google Drive. Ask me to write one first — or say "Create a Google Doc called My Notes saying ...".'
+      const txt = `There is no story, table, or outline in this chat yet to add to Google Drive. Ask me to write something first — or say "Create a ${typeLabel} about ..."!`
       messages.value.push({ id: ++reqCounter, role: 'assistant', text: txt, meta: 'Google Drive • Nothing to Save', streaming: false, copied: false })
       chatHistory.push({ role: 'Assistant', text: txt })
       persistCurrentChat()
       scrollToBottom()
       return
     }
-    const docName = intent.title || deriveDocTitle(bodyContent)
+
+    const docName = intent.title || fallbackTopic || deriveDocTitle(bodyContent)
     const idx = messages.value.push({
       id: ++reqCounter,
       role: 'assistant',
-      text: `Saving "${docName}" to Google Drive...`,
-      meta: 'Google Drive • Writing',
+      text: `Creating ${typeLabel} "${docName}" in Google Drive...`,
+      meta: `Google Drive • Creating ${typeLabel}`,
       streaming: true,
       copied: false,
     }) - 1
     scrollToBottom()
     try {
-      const saved = await saveToDrive({
+      const saved = await performTypedDriveSave({
+        targetType: intent.targetType || 'doc',
         name: docName,
         content: bodyContent,
-        mimeType: intent.asGoogleDoc ? 'text/html' : 'text/plain',
-        convertToGoogleDoc: intent.asGoogleDoc,
+        asGoogleDoc: intent.asGoogleDoc !== false,
       })
       messages.value[idx].streaming = false
-      messages.value[idx].text = `Saved "${saved.name}" to your Google Drive (${driveSession.value?.email || 'connected account'})!`
-      messages.value[idx].meta = 'Google Drive • Saved'
+      const slidesNote = saved.slideCount ? ` (${saved.slideCount} slides)` : ''
+      messages.value[idx].text = `Created ${typeLabel} "${saved.name}"${slidesNote} in your Google Drive (${driveSession.value?.email || 'connected account'})!`
+      messages.value[idx].meta = `Google Drive • Created ${typeLabel}`
       messages.value[idx].driveSavedUrl = saved.webViewLink
       messages.value[idx].driveSavedName = saved.name
       chatHistory.push({ role: 'Assistant', text: messages.value[idx].text })
@@ -899,8 +977,21 @@ function togglePermissionsMenu() {
 function toggleLibrarySidebar() {
   showPlusMenu.value = false
   showModels.value = false
+  showPermissionsMenu.value = false
   activeRailPanel.value = null
   sidebarExpanded.value = !sidebarExpanded.value
+}
+
+function togglePlusMenu() {
+  const next = !showPlusMenu.value
+  closePopovers()
+  showPlusMenu.value = next
+}
+
+function toggleModelsMenu() {
+  const next = !showModels.value
+  closePopovers()
+  showModels.value = next
 }
 
 function onSidebarMouseLeave() {
@@ -945,6 +1036,7 @@ function removeAttachment(id) {
 function toggleRailPanel(panel) {
   showPlusMenu.value = false
   showModels.value = false
+  showPermissionsMenu.value = false
   sidebarExpanded.value = false
   activeRailPanel.value = activeRailPanel.value === panel ? null : panel
   if (activeRailPanel.value === 'search') {
@@ -1114,6 +1206,7 @@ async function selectModel(m) {
   modelReady.value = false
   localStorage.setItem('lemai_model', m.id)
   loadVisible.value = true
+  loadError.value = false
   loadPct.value = 4
   loadText.value = `Loading ${m.name} (${m.sizeLabel})...`
 
@@ -1121,7 +1214,8 @@ async function selectModel(m) {
     const loadCfg = await resolveSecureLoadConfig(m)
     worker?.postMessage({ type: 'load', ...loadCfg })
   } catch (err) {
-    loadText.value = `Could not initialize vault: ${err.message || err}`
+    loadError.value = true
+    loadText.value = `Could not initialize ${m.name}. Try refreshing the page.`
   }
 }
 
@@ -1169,8 +1263,16 @@ function downloadCanvasHtml() {
 
 function openCanvasTab() {
   if (!canvasHtml.value) return
-  const blob = new Blob([canvasHtml.value], { type: 'text/html' })
-  window.open(URL.createObjectURL(blob), '_blank', 'noopener,noreferrer')
+  // Enforce sandbox CSP meta inside blob tab so Canvas runs in an opaque null origin (cannot read lemhand.com tokens!)
+  const cspMeta = '<meta http-equiv="Content-Security-Policy" content="sandbox allow-scripts allow-forms allow-modals;">'
+  const raw = String(canvasHtml.value)
+  const hardened = /<head[^>]*>/i.test(raw)
+    ? raw.replace(/<head[^>]*>/i, (m) => `${m}\n${cspMeta}`)
+    : `${cspMeta}\n${raw}`
+  const blob = new Blob([hardened], { type: 'text/html' })
+  const blobUrl = URL.createObjectURL(blob)
+  window.open(blobUrl, '_blank', 'noopener,noreferrer')
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 15000)
 }
 
 function copyWriterDoc() {
@@ -1774,7 +1876,10 @@ async function sendMessage(overrideText = null) {
   scrollToBottom()
 
   let temp = Number(knobTemp.value)
-  const recent = chatHistory.slice(-8)
+  const recent = chatHistory.slice(-8).map((m) => ({
+    role: m.role,
+    text: String(m.text || '').slice(0, 900),
+  }))
   let promptLines
   if (ragInfo) {
     const prior = recent.slice(0, -1).slice(-4).map((m) => `${m.role}: ${m.text}`)
@@ -1833,8 +1938,16 @@ function onDocClick() {
   closePopovers()
 }
 
+function onKeydownDoc(e) {
+  if (e.key === 'Escape') {
+    closePopovers()
+    showDrivePicker.value = false
+  }
+}
+
 onMounted(() => {
   document.addEventListener('click', onDocClick)
+  document.addEventListener('keydown', onKeydownDoc)
   worker = new Worker(new URL('../lemai/worker.js', import.meta.url), { type: 'module' })
   worker.onmessage = (ev) => {
     const msg = ev.data || {}
@@ -1853,6 +1966,7 @@ onMounted(() => {
     if (msg.type === 'loaded') {
       if (msg.id !== activeModel.value.id) return
       modelReady.value = true
+      loadError.value = false
       loadPct.value = 100
       loadVisible.value = false
       footStatus.value = `${activeModel.value.name} by LemHand • Encrypted local inference • Type / for Canvas, Writer & Python tools.`
@@ -1948,11 +2062,11 @@ onMounted(() => {
         }
         if (autoSaveSpec && !msg.stopped && finalDoc) {
           const docName = autoSaveSpec.title || deriveDocTitle(finalDoc)
-          saveToDrive({
+          performTypedDriveSave({
+            targetType: autoSaveSpec.targetType || 'doc',
             name: docName,
             content: finalDoc,
-            mimeType: autoSaveSpec.asGoogleDoc ? 'text/html' : 'text/plain',
-            convertToGoogleDoc: autoSaveSpec.asGoogleDoc,
+            asGoogleDoc: autoSaveSpec.asGoogleDoc !== false,
           }).then((saved) => {
             const m = messages.value[targetMsgIdx]
             if (m) {
@@ -1998,7 +2112,9 @@ onMounted(() => {
       if (msg.reqId && msg.reqId === currentReqId) {
         finishGeneration(`Error: ${msg.message}`, 0, 0, true)
       } else {
-        loadText.value = `Could not load model: ${msg.message}`
+        loadError.value = true
+        const cleanMsg = String(msg.message || 'Download failed').replace(/https?:\/\/\S+/g, 'model vault')
+        loadText.value = `${activeModel.value.name} unavailable (${cleanMsg})`
       }
     }
   }
@@ -2010,6 +2126,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   document.removeEventListener('click', onDocClick)
+  document.removeEventListener('keydown', onKeydownDoc)
   worker?.terminate()
   worker = null
 })
@@ -2124,7 +2241,7 @@ onUnmounted(() => {
       <template v-if="activeRailPanel === 'search'">
         <div class="drawer-head">
           <strong>Search Chats</strong>
-          <button type="button" class="copy-btn" @click="activeRailPanel = null">×</button>
+          <button type="button" class="drawer-close-btn" aria-label="Close Search" @click="activeRailPanel = null">×</button>
         </div>
         <input
           ref="searchInputRef"
@@ -2156,7 +2273,7 @@ onUnmounted(() => {
       <template v-else-if="activeRailPanel === 'settings'">
         <div class="drawer-head">
           <strong>Settings</strong>
-          <button type="button" class="copy-btn" @click="activeRailPanel = null">×</button>
+          <button type="button" class="drawer-close-btn" aria-label="Close Settings" @click="activeRailPanel = null">×</button>
         </div>
 
         <div class="setting-row">
@@ -2414,7 +2531,9 @@ onUnmounted(() => {
                     :disabled="driveConnecting"
                     @click="connectDriveAction(permGDriveWrite)"
                   >
-                    <img :src="gdriveLogo" alt="" class="gdrive-svg-ico btn" />
+                    <span class="gdrive-icon-badge" aria-hidden="true">
+                      <img :src="gdriveLogo" alt="" class="gdrive-svg-ico btn" />
+                    </span>
                     <span>{{ driveConnecting ? 'Connecting to Google...' : 'Connect Google Drive' }}</span>
                   </button>
                   <button type="button" class="gdrive-cfg-link" @click="showDriveClientConfig = !showDriveClientConfig">
@@ -2452,9 +2571,9 @@ onUnmounted(() => {
       </div>
 
       <!-- Discreet Floating Model Load Pill -->
-      <div v-if="loadVisible" class="load-pill" role="status" aria-live="polite">
+      <div v-if="loadVisible" class="load-pill" :class="{ error: loadError }" role="status" aria-live="polite">
         <span>{{ loadText }}</span>
-        <div class="progress-track">
+        <div v-if="!loadError" class="progress-track">
           <div class="progress-fill" :style="{ width: loadPct + '%' }"></div>
         </div>
       </div>
@@ -2493,7 +2612,7 @@ onUnmounted(() => {
                       <a
                         v-for="(src, si) in msg.ragInfo.sources"
                         :key="si"
-                        :href="src.url"
+                        :href="safeHref(src.url)"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="web-src-link"
@@ -2521,7 +2640,7 @@ onUnmounted(() => {
                   </div>
 
                   <div v-if="msg.driveSavedUrl" class="drive-saved-bar">
-                    <a :href="msg.driveSavedUrl" target="_blank" rel="noopener noreferrer" class="drive-open-link">
+                    <a :href="safeHref(msg.driveSavedUrl)" target="_blank" rel="noopener noreferrer" class="drive-open-link">
                       ↗ Open "{{ msg.driveSavedName || 'File' }}" in Google Drive
                     </a>
                   </div>
@@ -2682,29 +2801,30 @@ onUnmounted(() => {
                   </span>
                 </button>
 
-                <div class="pop-divider"></div>
-
-                <!-- Collapsible Legacy LemAI 1.0 Models -->
-                <button type="button" class="legacy-toggle" @click="showLegacyModels = !showLegacyModels">
-                  <span>Legacy Models (LemAI 1.0)</span>
-                  <span>{{ showLegacyModels ? '▾' : '▸' }}</span>
-                </button>
-                <div v-if="showLegacyModels" class="legacy-list">
-                  <button
-                    v-for="m in legacyModels"
-                    :key="m.id"
-                    type="button"
-                    class="model-opt"
-                    :class="{ selected: activeModel.id === m.id }"
-                    @click="selectModel(m)"
-                  >
-                    <span class="model-opt-check">{{ activeModel.id === m.id ? '✓' : '' }}</span>
-                    <span class="model-opt-info">
-                      <strong>{{ m.name }}</strong>
-                      <small>{{ m.subtitle }}</small>
-                    </span>
+                <!-- Collapsible Legacy Models (shown only if legacy entries exist) -->
+                <template v-if="legacyModels.length">
+                  <div class="pop-divider"></div>
+                  <button type="button" class="legacy-toggle" @click="showLegacyModels = !showLegacyModels">
+                    <span>Legacy Models (LemAI 1.0)</span>
+                    <span>{{ showLegacyModels ? '▾' : '▸' }}</span>
                   </button>
-                </div>
+                  <div v-if="showLegacyModels" class="legacy-list">
+                    <button
+                      v-for="m in legacyModels"
+                      :key="m.id"
+                      type="button"
+                      class="model-opt"
+                      :class="{ selected: activeModel.id === m.id }"
+                      @click="selectModel(m)"
+                    >
+                      <span class="model-opt-check">{{ activeModel.id === m.id ? '✓' : '' }}</span>
+                      <span class="model-opt-info">
+                        <strong>{{ m.name }}</strong>
+                        <small>{{ m.subtitle }}</small>
+                      </span>
+                    </button>
+                  </div>
+                </template>
 
                 <div class="pop-divider"></div>
                 <div class="pop-thinking-row">
@@ -2734,7 +2854,7 @@ onUnmounted(() => {
                   class="plus-btn"
                   :class="{ active: showPlusMenu }"
                   title="Upload Files, Code, PDFs & Tools (Canvas, Quiz, Python)"
-                  @click="showPlusMenu = !showPlusMenu; showModels = false; activeRailPanel = null"
+                  @click="togglePlusMenu"
                 >
                   <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
                     <line x1="12" y1="4.5" x2="12" y2="19.5"></line>
@@ -2762,7 +2882,7 @@ onUnmounted(() => {
                   type="button"
                   class="model-trigger"
                   :class="{ active: showModels }"
-                  @click="showModels = !showModels; showPlusMenu = false; activeRailPanel = null"
+                  @click="toggleModelsMenu"
                 >
                   <span>{{ activeModelShortName }}</span>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -3111,6 +3231,11 @@ onUnmounted(() => {
   line-height: 1.2;
 }
 
+.lemai-root :focus-visible {
+  outline: 2px solid rgba(16, 185, 129, 0.72) !important;
+  outline-offset: 2px !important;
+}
+
 .lemai-root[data-lemai-theme="light"] {
   --bg: #f6faf7;
   --rail-bg: #e7ede9;
@@ -3378,6 +3503,25 @@ onUnmounted(() => {
   font-size: 13.5px;
 }
 
+.drawer-close-btn {
+  width: 28px !important;
+  height: 28px !important;
+  border-radius: 8px !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+  font-size: 18px;
+  line-height: 1;
+  display: grid !important;
+  place-items: center;
+  cursor: pointer;
+}
+.drawer-close-btn:hover {
+  background: var(--bg-pill-hover) !important;
+  border-color: var(--border) !important;
+  color: var(--text) !important;
+}
+
 .drawer-search-input {
   width: 100%;
   padding: 9px 12px !important;
@@ -3631,11 +3775,11 @@ onUnmounted(() => {
   top: calc(100% + 10px);
   right: 0;
   width: 332px;
-  max-height: min(86vh, 690px);
+  max-height: min(74vh, 575px);
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: none;
-  padding: 11px 12px;
+  padding: 10px 11px;
   border-radius: 18px;
   background: var(--bg-popover);
   border: 1px solid var(--border);
@@ -3681,7 +3825,7 @@ onUnmounted(() => {
 .perm-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
 .perm-item {
@@ -3690,9 +3834,9 @@ onUnmounted(() => {
   align-items: flex-start !important;
   justify-content: flex-start !important;
   gap: 10px;
-  padding: 7px 9px !important;
+  padding: 6px 8px !important;
   margin: 0 !important;
-  border-radius: 12px !important;
+  border-radius: 11px !important;
   border: 1px solid transparent !important;
   background: rgba(255, 255, 255, 0.025) !important;
   color: var(--text) !important;
@@ -3735,8 +3879,8 @@ onUnmounted(() => {
   transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
 }
 
-.lemai-root[data-lemai-theme="light"] .perm-box {
-  border-color: rgba(15, 35, 24, 0.28);
+.lemai-root[data-lemai-theme="light"] .perm-box:not(.checked) {
+  border-color: rgba(15, 35, 24, 0.34);
   background: #ffffff;
 }
 
@@ -3900,6 +4044,14 @@ onUnmounted(() => {
 
 .lemai-root[data-lemai-theme="light"] .load-pill {
   background: rgba(255, 255, 255, 0.9);
+}
+
+.load-pill.error {
+  border-color: rgba(239, 68, 68, 0.38);
+  color: #fca5a5;
+}
+.lemai-root[data-lemai-theme="light"] .load-pill.error {
+  color: #b91c1c;
 }
 
 .progress-track {
@@ -4318,6 +4470,11 @@ onUnmounted(() => {
 }
 .send-btn:hover:not(:disabled) { transform: scale(1.04); filter: brightness(1.06); }
 .send-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.lemai-root[data-lemai-theme="light"] .send-btn:disabled {
+  background: #cbead7 !important;
+  color: #14532d !important;
+  opacity: 0.82;
+}
 .send-btn.stop-mode { background: #ef4444; color: #fff; }
 
 .composer-foot {
@@ -4507,7 +4664,7 @@ onUnmounted(() => {
   position: absolute;
   bottom: calc(100% + 8px);
   right: 46px;
-  width: 282px;
+  width: 318px;
   max-height: 440px;
   overflow-y: auto;
   overflow-x: hidden;
@@ -4546,7 +4703,7 @@ onUnmounted(() => {
 .model-opt-check { width: 14px; color: var(--accent-bright); font-weight: 700; font-size: 12px; flex-shrink: 0; text-align: center; }
 .model-opt-info { display: flex; flex-direction: column; align-items: flex-start; line-height: 1.18 !important; gap: 1px; min-width: 0; }
 .model-opt-info strong { font-size: 12.5px; font-weight: 600; color: var(--text); margin: 0 !important; padding: 0 !important; line-height: 1.2 !important; }
-.model-opt-info small { font-size: 10.5px; color: var(--text-muted); margin: 0 !important; padding: 0 !important; line-height: 1.2 !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 205px; }
+.model-opt-info small { font-size: 10.5px; color: var(--text-muted); margin: 0 !important; padding: 0 !important; line-height: 1.2 !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 256px; }
 
 .legacy-toggle {
   width: 100% !important;
@@ -5336,10 +5493,21 @@ onUnmounted(() => {
   object-fit: contain;
 }
 .gdrive-svg-ico.sm { width: 15px; height: 15px; }
-.gdrive-svg-ico.btn { width: 17px; height: 17px; }
+.gdrive-svg-ico.btn { width: 15px; height: 15px; }
 .gdrive-svg-ico.menu { width: 18px; height: 18px; }
 .gdrive-svg-ico.md { width: 20px; height: 20px; }
 .gdrive-svg-ico.lg { width: 24px; height: 24px; }
+
+.gdrive-icon-badge {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: #ffffff;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.16);
+}
 
 .drive-modal-title-wrap {
   display: flex;

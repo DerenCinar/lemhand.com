@@ -13,7 +13,7 @@ const ALLOWED_IMPORTS = new Set([
 const FORBIDDEN_PATTERNS = [
   /\b(?:open|exec|eval|compile|__import__|globals|locals|vars|dir|getattr|setattr|delattr|breakpoint|input|memoryview|type|object)\s*\(/,
   /__[a-zA-Z0-9_]+__/,
-  /\b(?:os|sys|subprocess|shutil|socket|urllib|http|requests|pathlib|importlib|ctypes|pickle|builtins|io|tempfile|signal|threading|multiprocessing)\b/,
+  /\b(?:os|sys|subprocess|shutil|socket|urllib|http|requests|pathlib|importlib|ctypes|pickle|builtins|io|tempfile|signal|threading|multiprocessing|js|pyodide|pyodide_js|micropip|emscripten)\b/,
 ];
 
 const MONTHS = {

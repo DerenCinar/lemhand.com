@@ -501,22 +501,50 @@ export async function readDriveFile(file) {
 }
 
 function markdownToSimpleHtml(md) {
-  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  return String(md || "")
-    .split(/\r?\n\r?\n/)
-    .map((block) => {
-      const b = block.trim();
-      if (!b) return "";
-      if (b.startsWith("### ")) return `<h3>${esc(b.slice(4))}</h3>`;
-      if (b.startsWith("## ")) return `<h2>${esc(b.slice(3))}</h2>`;
-      if (b.startsWith("# ")) return `<h1>${esc(b.slice(2))}</h1>`;
-      return `<p>${esc(b).replace(/\r?\n/g, "<br>")}</p>`;
-    })
-    .filter(Boolean)
-    .join("\n");
+  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const formatInline = (s) => esc(s).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  const lines = String(md || "").split(/\r?\n/);
+  const out = [];
+  let inUl = false;
+  let inOl = false;
+  const closeLists = () => {
+    if (inUl) { out.push("</ul>"); inUl = false; }
+    if (inOl) { out.push("</ol>"); inOl = false; }
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      closeLists();
+      continue;
+    }
+    if (line.startsWith("### ")) {
+      closeLists();
+      out.push(`<h3>${formatInline(line.slice(4))}</h3>`);
+    } else if (line.startsWith("## ")) {
+      closeLists();
+      out.push(`<h2>${formatInline(line.slice(3))}</h2>`);
+    } else if (line.startsWith("# ")) {
+      closeLists();
+      out.push(`<h1>${formatInline(line.slice(2))}</h1>`);
+    } else if (/^[-*•]\s+/.test(line)) {
+      if (inOl) { out.push("</ol>"); inOl = false; }
+      if (!inUl) { out.push("<ul>"); inUl = true; }
+      out.push(`<li>${formatInline(line.replace(/^[-*•]\s+/, ""))}</li>`);
+    } else if (/^\d+[.)]\s+/.test(line)) {
+      if (inUl) { out.push("</ul>"); inUl = false; }
+      if (!inOl) { out.push("<ol>"); inOl = true; }
+      out.push(`<li>${formatInline(line.replace(/^\d+[.)]\s+/, ""))}</li>`);
+    } else {
+      closeLists();
+      out.push(`<p>${formatInline(line)}</p>`);
+    }
+  }
+  closeLists();
+  return out.join("\n");
 }
 
-export async function saveToDrive({ name, content, mimeType = "text/plain", convertToGoogleDoc = false } = {}) {
+function assertWriteAuth() {
   const session = loadDriveSession();
   if (!session?.accessToken) {
     throw new Error("Not connected to Google Drive. Connect in the Permissions menu first.");
@@ -524,6 +552,11 @@ export async function saveToDrive({ name, content, mimeType = "text/plain", conv
   if (!hasWriteScope(session)) {
     throw new Error("Google Drive Write permission is not granted yet. Enable Google Drive — Write in Permissions and reconnect.");
   }
+  return session;
+}
+
+export async function saveToDrive({ name, content, mimeType = "text/plain", convertToGoogleDoc = false } = {}) {
+  assertWriteAuth();
 
   const safeName = String(name || `LemAI Document ${new Date().toISOString().slice(0, 10)}`).trim();
   const boundary = `-------lemai_drive_${Date.now().toString(36)}`;
@@ -564,6 +597,291 @@ export async function saveToDrive({ name, content, mimeType = "text/plain", conv
   };
 }
 
+// Protect spreadsheet exports from formula injection while preserving numbers like -42 or $1,200
+export function sanitizeCsvCell(raw) {
+  const s = String(raw ?? "").replace(/\r?\n/g, " ").trim();
+  const safe = /^[=+@\t]/.test(s) || (/^-/.test(s) && !/^-\d/.test(s)) ? `'${s}` : s;
+  if (/[",]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+export function contentToCsv(content, title = "Spreadsheet") {
+  const txt = String(content || "").trim();
+  const lines = txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  // 1. Markdown pipe table ("| Category | Amount |")
+  const pipeLines = lines.filter((l) => /^\|.*\|$/.test(l) && !/^\|[\s:|-]+\|$/.test(l));
+  if (pipeLines.length >= 2) {
+    const rows = pipeLines.map((l) =>
+      l.replace(/^\||\|$/g, "").split("|").map((c) => c.trim())
+    );
+    return rows.map((r) => r.map(sanitizeCsvCell).join(",")).join("\n");
+  }
+
+  // 2. Existing multi-row CSV
+  const commaRows = lines.filter((l) => (l.match(/,/g) || []).length >= 1 && !/\.\s*$/.test(l));
+  if (commaRows.length >= 2 && commaRows.length >= Math.floor(lines.length * 0.6)) {
+    return commaRows
+      .map((l) => l.split(",").map((c) => sanitizeCsvCell(c.replace(/^"|"$/g, ""))).join(","))
+      .join("\n");
+  }
+
+  // 3. Key: Value or Bullet items
+  const kvPairs = [];
+  for (const l of lines) {
+    const clean = l.replace(/^[-*•\d.)\s]+/, "").trim();
+    if (!clean || clean.startsWith("#")) continue;
+    const kv = clean.match(/^([^:]{2,42}):\s+(.+)$/);
+    if (kv) kvPairs.push([kv[1].trim(), kv[2].trim()]);
+    else kvPairs.push([clean, ""]);
+  }
+  if (kvPairs.length >= 2) {
+    const hasSecondCol = kvPairs.some((p) => p[1].length > 0);
+    const header = hasSecondCol ? ["Item", "Details"] : ["#", title || "Item"];
+    const rows = [
+      header,
+      ...kvPairs.map((p, idx) => (hasSecondCol ? p : [String(idx + 1), p[0]])),
+    ];
+    return rows.map((r) => r.map(sanitizeCsvCell).join(",")).join("\n");
+  }
+
+  // 4. Smart starter spreadsheet when created directly from a short topic prompt
+  const low = `${txt} ${title}`.toLowerCase();
+  let rows;
+  if (/budget|expense|finance|money|spending/.test(low)) {
+    rows = [
+      ["Category", "Planned ($)", "Actual ($)", "Notes"],
+      ["Housing & Utilities", "1200", "", "Rent/mortgage & power"],
+      ["Groceries", "400", "", "Monthly food budget"],
+      ["Transportation", "200", "", "Fuel, transit, insurance"],
+      ["Savings & Investing", "500", "", "Emergency fund & goals"],
+      ["Discretionary", "250", "", "Dining, hobbies, subscriptions"],
+    ];
+  } else if (/study|schedule|plan|homework|finals|week/.test(low)) {
+    rows = [
+      ["Day", "Subject / Task", "Duration", "Status"],
+      ["Monday", "Core Concepts Review", "60 min", "Planned"],
+      ["Tuesday", "Practice Problems", "60 min", "Planned"],
+      ["Wednesday", "Active Recall Quiz", "45 min", "Planned"],
+      ["Thursday", "Weak Areas Deep Dive", "60 min", "Planned"],
+      ["Friday", "FullTimed Review", "45 min", "Planned"],
+    ];
+  } else if (/workout|fitness|gym|exercise/.test(low)) {
+    rows = [
+      ["Day", "Focus", "Exercises", "Duration"],
+      ["Monday", "Upper Body", "Push-ups, Rows, Shoulder Press", "45 min"],
+      ["Wednesday", "Lower Body & Core", "Squats, Lunges, Planks", "45 min"],
+      ["Friday", "Cardio & Mobility", "Run / Cycling, Stretching", "40 min"],
+    ];
+  } else {
+    rows = [
+      ["Item", "Description", "Status", "Notes"],
+      [title || "Entry 1", txt.slice(0, 140) || "Created with LemAI", "Open", ""],
+    ];
+  }
+  return rows.map((r) => r.map(sanitizeCsvCell).join(",")).join("\n");
+}
+
+export async function saveSheetToDrive({ name, content } = {}) {
+  assertWriteAuth();
+  const safeName = String(name || `LemAI Spreadsheet ${new Date().toISOString().slice(0, 10)}`)
+    .replace(/\.(csv|xlsx|xls)$/i, "")
+    .trim();
+  const csvData = contentToCsv(content, safeName);
+  const boundary = `-------lemai_sheet_${Date.now().toString(36)}`;
+  const metadata = { name: safeName, mimeType: MIME_GSHEET };
+  const multipartBody =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: text/csv; charset=UTF-8\r\n\r\n` +
+    `${csvData}\r\n` +
+    `--${boundary}--`;
+
+  const res = await driveFetch(
+    `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,name,mimeType,webViewLink`,
+    {
+      method: "POST",
+      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+      body: multipartBody,
+    }
+  );
+  const created = await res.json();
+  return {
+    id: created.id,
+    name: created.name || safeName,
+    mimeType: created.mimeType || MIME_GSHEET,
+    webViewLink: created.webViewLink || `https://docs.google.com/spreadsheets/d/${created.id}/edit`,
+  };
+}
+
+export function contentToSlidesData(content, fallbackTitle = "LemAI Presentation") {
+  const txt = String(content || "").trim();
+  let deckTitle = fallbackTitle || "LemAI Presentation";
+  const h1M = txt.match(/^#\s+([^\n]+)/m);
+  if (h1M) deckTitle = h1M[1].replace(/[*_`]+/g, "").trim().slice(0, 72);
+
+  const slides = [];
+  const rawSections = txt.split(/\n(?=#{2,3}\s+)/);
+
+  if (rawSections.length >= 2) {
+    for (const sec of rawSections) {
+      const lines = sec.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (!lines.length) continue;
+      if (/^#\s+/.test(lines[0]) && lines.length === 1) continue;
+      const rawHeading = lines[0].replace(/^#{1,3}\s+/, "").replace(/^Slide\s+\d+\s*[:.-]\s*/i, "").trim();
+      const bodyLines = lines.slice(1)
+        .map((l) => l.replace(/^[-*•\d.)\s]+/, "").replace(/\*\*([^*]+)\*\*/g, "$1").trim())
+        .filter((l) => l.length >= 2);
+      if (rawHeading && bodyLines.length) {
+        slides.push({ title: rawHeading.slice(0, 65), bullets: bodyLines.slice(0, 6) });
+      }
+    }
+  }
+
+  if (!slides.length && txt.length >= 30) {
+    // Split numbered items, paragraphs, or sentences into structured 3-bullet slides
+    const paras = txt
+      .split(/\n\s*\n/)
+      .map((p) => p.replace(/^#+\s+/, "").replace(/\*\*([^*]+)\*\*/g, "$1").trim())
+      .filter((p) => p.length >= 12 && p !== deckTitle);
+    const items = paras.length >= 2
+      ? paras
+      : txt.split(/(?<=[.!?])\s+/).filter((s) => s.trim().length >= 12);
+
+    const chunkSize = 3;
+    for (let i = 0; i < items.length && slides.length < 7; i += chunkSize) {
+      const chunk = items.slice(i, i + chunkSize).map((s) => s.slice(0, 180));
+      slides.push({
+        title: slides.length === 0 ? "Key Points" : `Section ${slides.length + 1}`,
+        bullets: chunk,
+      });
+    }
+  }
+
+  if (!slides.length) {
+    const cleanTopic = deckTitle.replace(/^LemAI Presentation$/i, "Key Topic");
+    slides.push(
+      {
+        title: `Overview of ${cleanTopic}`,
+        bullets: [
+          `Core concepts and purpose of ${cleanTopic}`,
+          "Why this topic matters today",
+          "Key context and goals covered in this deck",
+        ],
+      },
+      {
+        title: "Core Pillars & Highlights",
+        bullets: [
+          "Primary principles and foundational facts",
+          "Practical real-world applications",
+          "Important trade-offs and considerations",
+        ],
+      },
+      {
+        title: "Summary & Next Steps",
+        bullets: [
+          `Key takeaways from ${cleanTopic}`,
+          "Recommended next actions",
+          "Created directly with LemAI",
+        ],
+      }
+    );
+  }
+
+  return { deckTitle: deckTitle.slice(0, 72), slides: slides.slice(0, 10) };
+}
+
+export async function buildPptxArrayBuffer({ deckTitle, slides }) {
+  const mod = await import("pptxgenjs");
+  const PptxGenJS = mod.default || mod;
+  const pptx = new PptxGenJS();
+  pptx.layout = "LAYOUT_WIDE";
+  pptx.title = deckTitle;
+  pptx.author = "LemAI by LemHand";
+
+  // Slide 1: Cover Slide (deep obsidian + emerald accent)
+  const cover = pptx.addSlide();
+  cover.background = { color: "0E1311" };
+  cover.addShape(pptx.ShapeType.rect, { x: 0.7, y: 1.55, w: 0.1, h: 2.3, fill: { color: "10B981" } });
+  cover.addText(deckTitle, {
+    x: 1.05, y: 1.55, w: 11.2, h: 1.5,
+    fontSize: 36, bold: true, color: "F4FBF7", fontFace: "Arial",
+  });
+  cover.addText("Generated with LemAI • LemHand Ecosystem", {
+    x: 1.05, y: 3.3, w: 9.0, h: 0.5,
+    fontSize: 15, color: "7FD4A8", fontFace: "Arial",
+  });
+
+  // Content Slides
+  slides.forEach((s, idx) => {
+    const slide = pptx.addSlide();
+    slide.background = { color: "121715" };
+    slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: 13.33, h: 0.08, fill: { color: "10B981" } });
+    slide.addText(s.title, {
+      x: 0.8, y: 0.48, w: 11.7, h: 0.8,
+      fontSize: 26, bold: true, color: "F4FBF7", fontFace: "Arial",
+    });
+    const bulletRuns = s.bullets.map((b) => ({
+      text: b,
+      options: { bullet: { indent: 18 }, breakLine: true, paraSpaceAfter: 10 },
+    }));
+    slide.addText(bulletRuns, {
+      x: 0.9, y: 1.45, w: 11.4, h: 5.2,
+      fontSize: 18, color: "D5E2DA", fontFace: "Arial", valign: "top",
+    });
+    slide.addText(`${idx + 2} / ${slides.length + 1}`, {
+      x: 11.5, y: 6.95, w: 1.3, h: 0.35,
+      fontSize: 11, color: "6F8378", align: "right", fontFace: "Arial",
+    });
+  });
+
+  return pptx.write({ outputType: "arraybuffer" });
+}
+
+export async function saveSlidesToDrive({ name, content } = {}) {
+  assertWriteAuth();
+  const parsed = contentToSlidesData(content, name || "LemAI Presentation");
+  const safeName = String(name || parsed.deckTitle || `LemAI Slides ${new Date().toISOString().slice(0, 10)}`)
+    .replace(/\.(pptx|ppt)$/i, "")
+    .trim();
+
+  const pptxBuf = await buildPptxArrayBuffer({ deckTitle: safeName, slides: parsed.slides });
+  const boundary = `-------lemai_slides_${Date.now().toString(36)}`;
+  const metadata = { name: safeName, mimeType: MIME_GSLIDE };
+  const head =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: application/vnd.openxmlformats-officedocument.presentationml.presentation\r\n\r\n`;
+  const tail = `\r\n--${boundary}--`;
+
+  const bodyBlob = new Blob([head, new Uint8Array(pptxBuf), tail], {
+    type: `multipart/related; boundary=${boundary}`,
+  });
+
+  const res = await driveFetch(
+    `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,name,mimeType,webViewLink`,
+    {
+      method: "POST",
+      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+      body: bodyBlob,
+    }
+  );
+  const created = await res.json();
+  return {
+    id: created.id,
+    name: created.name || safeName,
+    mimeType: created.mimeType || MIME_GSLIDE,
+    slideCount: parsed.slides.length + 1,
+    webViewLink: created.webViewLink || `https://docs.google.com/presentation/d/${created.id}/edit`,
+  };
+}
+
 function cleanExtractedFileName(raw) {
   return String(raw || "")
     .replace(/^["'“‘`]+|["'”’`]+$/g, "")
@@ -598,6 +916,16 @@ export function deriveDocTitle(content, fallback = "") {
   return fallback || `LemAI Document ${new Date().toISOString().slice(0, 10)}`;
 }
 
+function detectDriveTargetType(low) {
+  if (/\b(google\s+slides?|slides?|presentation|slide\s*deck|powerpoint|präsentation|diapositivas)\b/i.test(low)) {
+    return "slides";
+  }
+  if (/\b(google\s+sheets?|spreadsheets?|csv\b|tabelle|hoja\s+de\s+cálculo)\b/i.test(low)) {
+    return "sheet";
+  }
+  return "doc";
+}
+
 // Natural-language Google Drive intent detector for LemAI chat
 export function detectDriveIntent(rawText) {
   const t = String(rawText || "").trim();
@@ -609,42 +937,51 @@ export function detectDriveIntent(rawText) {
     return null;
   }
 
-  // 1. Write / Add / Save / Put / Export / Create Google Doc intent (exclude "create a quiz from my Google Drive")
+  // 1. Write / Add / Save / Put / Export / Convert / Create Google Doc, Sheet, or Slides
   const isQuizReq = /\b(quiz|flashcard|test\s+me)\b/i.test(low);
+  const targetType = detectDriveTargetType(low);
   const isSaveAction =
     !isQuizReq &&
     (
-      /\b(save|add|put|upload|export|store|send|move|copy|speicher|füge)\b[\s\S]*\b(google\s+drive|gdrive|my\s+drive|google\s+doc)/i.test(low) ||
-      /\b(create|make|write|new|erstell)\s+(?:a\s+|an\s+|new\s+)?(?:google\s+doc(?:ument)?|file\s+(?:in|on|to)\s+(?:my\s+)?(?:google\s+drive|drive))/i.test(low)
+      /\b(save|add|put|turn|convert|upload|export|store|send|move|copy|speicher|füge|mach)\b[\s\S]*\b(google\s+drive|gdrive|my\s+drive|google\s+(?:doc|sheet|slide))/i.test(low) ||
+      /\b(create|make|build|generate|write|new|erstell)\s+(?:a\s+|an\s+|new\s+)?(?:google\s+(?:doc(?:ument)?|sheet(?:s)?|spreadsheet|slide(?:s)?(?:\s+(?:deck|presentation))?)|spreadsheet\s+(?:in|on|for)|presentation\s+(?:in|on|for)|file\s+(?:in|on|to)\s+(?:my\s+)?(?:google\s+drive|drive))/i.test(low)
     );
   if (isSaveAction) {
     const titleM =
       t.match(/\b(?:called|named|titled|as|namens)\s+["'“‘]([^"'”’\n]{2,80})["'”’]/i) ||
-      t.match(/\b(?:called|named|titled|as|namens)\s+([^,\n?!.]{2,60}?)(?=\s+(?:to|in|on|with|saying|containing|and)\b|[.,?!]|$)/i);
-    // Only treat explicit inline body markers as literal content (NEVER grab "about ..." or the user's command!)
+      t.match(/\b(?:called|named|titled|as|namens)\s+([^,\n?!.]{2,60}?)(?=\s+(?:to|in|on|with|saying|containing|about|and)\b|[.,?!]|$)/i);
     const bodyM = t.match(/\b(?:with\s+(?:the\s+)?(?:content|text|body)|saying|containing)\s*[:\-]?\s*["'“]?([\s\S]+?)["'”]?$/i);
 
-    // Detect combined 1-step prompt: "Write a story about a robot and add/save it to Google Drive"
+    // Combined 1-step: "Write a story about a robot and add it to Google Drive" or "Write an outline about AI and turn it into Google Slides"
     const combinedM = t.match(
-      /^((?:write|draft|compose|create)\s+(?:me\s+)?(?:a|an)?\s*(?:short\s+|long\s+)?(?:story|essay|poem|report|email|letter|article|paragraph|summary)\b[\s\S]*?)\s+(?:and|then)\s+(?:add|save|put|upload|export|store|send)\b/i
+      /^((?:write|draft|compose|create|make|plan)\s+(?:me\s+)?(?:a|an)?\s*(?:short\s+|long\s+)?(?:story|essay|poem|report|email|letter|article|paragraph|summary|budget|schedule|table|list|outline)\b[\s\S]*?)\s+(?:and|then)\s+(?:add|save|put|turn|convert|upload|export|store|send)\b/i
     );
     if (combinedM && !bodyM) {
       return {
         action: "write_and_save",
         task: "write_and_save",
+        targetType,
         writePrompt: combinedM[1].trim(),
         title: titleM ? titleM[1].trim() : "",
-        asGoogleDoc: /\bgoogle\s+doc/i.test(low) || !/\.(txt|md|html|csv|json)\b/i.test(low),
+        asGoogleDoc: targetType === "doc" && (!/\.(txt|md|html|csv|json)\b/i.test(low)),
       };
     }
+
+    // Fresh Sheet or Slides topic without prior context: e.g. "Create a Google Sheet for a monthly budget" / "Make Google Slides about Mars"
+    const topicM = t.match(/\b(?:about|for|on|über|sobre)\s+([^\n?!]{3,80})/i);
+    const freshTopic = topicM
+      ? topicM[1].replace(/\s+(?:in|into|on|to)\s+(?:my\s+)?(?:google\s+drive|drive|google\s+(?:doc|sheet|slide))[\s\S]*$/i, "").replace(/^(?:a|an|the|my)\s+/i, "").trim()
+      : "";
 
     const explicitBody = bodyM ? bodyM[1].trim() : "";
     return {
       action: "write",
       task: "write",
+      targetType,
       title: titleM ? titleM[1].trim() : "",
       content: explicitBody,
-      asGoogleDoc: /\bgoogle\s+doc/i.test(low) || !/\.(txt|md|html|csv|json)\b/i.test(low),
+      freshTopic,
+      asGoogleDoc: targetType === "doc" && (!/\.(txt|md|html|csv|json)\b/i.test(low)),
     };
   }
 
