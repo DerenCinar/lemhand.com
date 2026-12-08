@@ -10,6 +10,17 @@ const _kParts = ["LH-2026-", "LemAI-", "Vault-Key-", "94a7e3c1b8f2"];
 
 export const MODEL_CATALOG = [
   {
+    id: "lemai-3-0-pro",
+    name: "LemAI 3.0 Pro",
+    subtitle: "126M GQA • EN • DE • ES • WebGPU (89 MB)",
+    group: "LemAI 3.0",
+    legacy: false,
+    sizeLabel: "89 MB",
+    bytes: 88833925,
+    v: 1,
+    shards: ["lemai-3-0-pro.lmai.0", "lemai-3-0-pro.lmai.1"],
+  },
+  {
     id: "lemai-2-0-pro",
     name: "LemAI 2.0 Pro",
     subtitle: "Multilingual EN • DE • ES (109 MB)",
