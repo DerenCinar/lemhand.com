@@ -2493,7 +2493,8 @@ onMounted(() => {
       loadError.value = false
       loadPct.value = 100
       loadVisible.value = false
-      footStatus.value = `${activeModel.value.name} by LemHand • Encrypted local inference • Type / for Canvas, Writer & Python tools.`
+      const engineTag = msg.backend === 'webgpu' ? 'WebGPU Accelerated' : 'Local CPU Inference'
+      footStatus.value = `${activeModel.value.name} by LemHand • ${engineTag} • Type / for Canvas, Writer & Python tools.`
       return
     }
     if (msg.type === 'pyStatus') {

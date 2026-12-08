@@ -1,6 +1,7 @@
-// Web Worker for LemAI browser inference — supports main chat models, encrypted .lmai vaults,
-// internal Python tool-maker (LemAI-Py), and streaming specialist models (LemAI Canvas & LemAI Writer).
-import { GPT, sample } from "./gpt.js";
+// Web Worker for LemAI browser inference — supports main chat models (WebGPU + CPU),
+// encrypted .lmai vaults, internal Python tool-maker (LemAI-Py), and streaming specialists.
+import { GPT, decryptVaultPayload, fetchUnpackedModel, sample } from "./gpt.js";
+import { WebGPUGPT } from "./webgpu_gpt.js";
 
 let model = null;
 let loadedKey = "";
@@ -11,11 +12,24 @@ let stopRequested = false;
 
 const yieldEventLoop = () => new Promise((r) => setTimeout(r, 0));
 
-async function loadAnyModel(cfg, onProgress) {
-  if (cfg.vault && Array.isArray(cfg.shards) && cfg.shards.length > 0) {
-    return GPT.loadVault(cfg.shards, cfg.keyMaterial, cfg.id, onProgress, cfg.estBytes || 0);
+async function loadAnyModel(cfg, onProgress, preferWebGpu = false) {
+  const { meta, weightBuf } = (cfg.vault && Array.isArray(cfg.shards) && cfg.shards.length > 0)
+    ? await decryptVaultPayload(cfg.shards, cfg.keyMaterial, cfg.id, onProgress, cfg.estBytes || 0)
+    : await fetchUnpackedModel(cfg.base, onProgress);
+
+  let inst = null;
+  if (preferWebGpu && WebGPUGPT.isAvailable()) {
+    try {
+      inst = await WebGPUGPT.create(meta, weightBuf);
+    } catch {
+      inst = null;
+    }
   }
-  return GPT.load(cfg.base, onProgress);
+  if (!inst) {
+    inst = new GPT(meta, weightBuf);
+  }
+  new Uint8Array(weightBuf).fill(0);
+  return inst;
 }
 
 self.onmessage = async (ev) => {
@@ -32,22 +46,25 @@ self.onmessage = async (ev) => {
         self.postMessage({
           type: "loaded",
           id: msg.id,
+          backend: model.backend || "cpu",
           params: model.numParams(),
           step: model.meta.step,
           valLoss: model.meta.val_loss,
         });
         return;
       }
+      model?.destroy?.();
       model = null;
       loadedKey = "";
       self.postMessage({ type: "progress", id: msg.id, loaded: 0, total: msg.estBytes || 1, phase: "downloading" });
       model = await loadAnyModel(msg, (loaded, total) => {
         self.postMessage({ type: "progress", id: msg.id, loaded, total, phase: "downloading" });
-      });
+      }, msg.preferWebGpu !== false);
       loadedKey = key;
       self.postMessage({
         type: "loaded",
         id: msg.id,
+        backend: model.backend || "cpu",
         params: model.numParams(),
         step: model.meta.step,
         valLoss: model.meta.val_loss,
@@ -267,7 +284,11 @@ self.onmessage = async (ev) => {
           self.postMessage({ type: "done", reqId, text: "", stopped: true, tokens: 0, tokPerSec: 0 });
           return;
         }
-        logits = model.step(trimmed[i], false).logits;
+        if (i + 1 < trimmed.length && model.prefillToken) {
+          await model.prefillToken(trimmed[i]);
+        } else {
+          logits = (await model.stepAsync(trimmed[i], false)).logits;
+        }
       }
 
       const contextIds = [...trimmed];
@@ -325,7 +346,7 @@ self.onmessage = async (ev) => {
         });
 
         if (step + 1 < maxTokens && !stopRequested) {
-          logits = model.step(tokId, false).logits;
+          logits = (await model.stepAsync(tokId, false)).logits;
         }
       }
 
