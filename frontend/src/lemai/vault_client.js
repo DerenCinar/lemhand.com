@@ -17,7 +17,7 @@ export const MODEL_CATALOG = [
     legacy: false,
     sizeLabel: "89 MB",
     bytes: 88833925,
-    v: 1,
+    v: 2,
     shards: ["lemai-3-0-pro.lmai.0", "lemai-3-0-pro.lmai.1"],
   },
   {
