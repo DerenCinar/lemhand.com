@@ -1,8 +1,9 @@
-// Browser-native zero-API-key tool suite for LemAI 1.5:
+// Browser-native tool suite for LemAI:
 // 1. Safe exact Math & Unit Converter (no eval!)
+// 1b. Exact Deterministic Reasoning (HFE Reliability Floor)
 // 2. Live Open-Meteo Weather (CORS-open)
 // 3. Wiktionary Definitions (CORS-open)
-// 4. Smart Multi-Section Wikipedia + Simple English Wikipedia with multi-turn topic resolution
+// 4. Tavily Web Search (via /api/search proxy) + Multi-Section Wikipedia fallback with multi-turn topic resolution
 
 const STOPWORDS = new Set([
   "a","an","the","is","are","was","were","be","been","being","am","do","does","did",
@@ -104,6 +105,7 @@ function shouldSkipSearch(question) {
 }
 
 const FOLLOWUP_RE = /\b(he|him|his|she|her|hers|it|its|they|them|their|there|that|more|else|again)\b/i;
+const GENERIC_FOLLOWUP_RE = /\b(stations?|stops?|schedule|frequency|frequent|rush\s+hour|hours|price|cost|tickets?|fares?|lines?|routes?|history|founder|owner|ceo|size|length|population|capital|specs?|features?)\b/i;
 
 const wikiCache = new Map();
 
@@ -220,7 +222,6 @@ export function trySolveMath(question) {
   const unitM = low.match(/(-?\d+(?:\.\d+)?)\s*(?:degrees?\s*)?(f|fahrenheit|c|celsius|miles?|mi|km|kilometers?|lbs?|pounds?|kg|kilograms?|feet|ft|cm|inches?|in)\s+(?:to|in)\s+(f|fahrenheit|c|celsius|miles?|mi|km|kilometers?|lbs?|pounds?|kg|kilograms?|feet|ft|cm|inches?|in)\b/);
   if (unitM) {
     const v = Number(unitM[1]);
-    const u1 = unitM[2][0], u2 = unitM[3][0];
     let ans = null, label = "";
     if ((unitM[2].startsWith("f") && unitM[3].startsWith("c")) && unitM[2] !== "ft" && unitM[2] !== "feet") {
       ans = ((v - 32) * 5) / 9; label = `${v}°F = ${fmtNum(ans)}°C`;
@@ -306,8 +307,6 @@ export function trySolveMath(question) {
 }
 
 // ---------------------------------------------------------------- 1b. Exact Deterministic Reasoning (HFE Reliability Floor)
-// Handles exact character/string operations, decimal comparisons, calendar/clock math, sorting,
-// and structured extraction where BPE subword tokenization normally blinds LLMs.
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const YEAR_MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
@@ -315,7 +314,7 @@ export function trySolveExactReasoning(question) {
   const q = String(question || "").trim();
   const low = q.toLowerCase();
 
-  // 1. Exact Character / Letter Counting: "How many 'r's in strawberry?" / "Count occurrences of 'n' in cinnamon"
+  // 1. Exact Character / Letter Counting
   const countM =
     q.match(/how\s+many\s+(?:times\s+does\s+the\s+letter\s+)?['"`]?([a-z])['"`]?(?:'?s|\s+letters?)?\s+(?:appear\s+in|are\s+(?:there\s+)?in)\s+(?:the\s+word\s+)?['"`]?([a-z]+)['"`]?/i) ||
     q.match(/count\s+(?:the\s+)?(?:occurrences\s+of\s+)?(?:the\s+letter\s+)?['"`]?([a-z])['"`]?\s+in\s+(?:the\s+word\s+)?['"`]?([a-z]+)['"`]?/i) ||
@@ -333,7 +332,7 @@ export function trySolveExactReasoning(question) {
     }
   }
 
-  // 2. Exact Letter Position / Indexing: "What is the 4th letter of telescope?"
+  // 2. Exact Letter Position / Indexing
   const idxM =
     q.match(/(?:what\s+is\s+the|give\s+the)\s+(\d+)(?:st|nd|rd|th)\s+(?:letter|character)\s+(?:of|in)\s+(?:the\s+word\s+)?['"`]?([a-z]+)['"`]?/i) ||
     q.match(/which\s+(?:letter|character)\s+is\s+at\s+position\s+(\d+)\s+in\s+(?:the\s+word\s+)?['"`]?([a-z]+)['"`]?/i) ||
@@ -350,7 +349,7 @@ export function trySolveExactReasoning(question) {
     }
   }
 
-  // 3. Exact String Reversal: "Spell avocado backwards" / "Reverse the string avocado"
+  // 3. Exact String Reversal
   const revM =
     q.match(/(?:spell|write)\s+(?:the\s+(?:word|letters\s+of)\s+)?['"`]?([a-z0-9]+)['"`]?\s+(?:backwards|in\s+reverse(?:\s+order)?)/i) ||
     q.match(/(?:what\s+is\s+['"`]?([a-z0-9]+)['"`]?\s+reversed|reverse\s+(?:the\s+(?:word|string)\s+)?['"`]?([a-z0-9]+)['"`]?)/i);
@@ -363,7 +362,7 @@ export function trySolveExactReasoning(question) {
     }
   }
 
-  // 4. Exact Word Count: 'How many words are in this sentence: "..."'
+  // 4. Exact Word Count
   const wcM = q.match(/(?:how\s+many\s+words|word\s+count|count\s+(?:the\s+)?(?:exact\s+number\s+of\s+)?words)[^"']*["']([^"']{4,400})["']/i);
   if (wcM) {
     const words = wcM[1].trim().split(/\s+/).filter(Boolean);
@@ -371,7 +370,7 @@ export function trySolveExactReasoning(question) {
     return { tool: "Exact Reasoner", badge: `Word count = ${words.length}`, answer: ans, summary: ans };
   }
 
-  // 5. Exact Decimal / Number Comparison: "Which number is larger: 14.9 or 14.17?" / "Is 9.11 greater than 9.9?"
+  // 5. Exact Decimal / Number Comparison
   const cmpM = q.match(/\b(?:which(?:\s+number|\s+one)?\s+(?:is|has\s+the)\s+(?:larger|bigger|greater|higher|smaller|less)|between\s+(-?\d+(?:\.\d+)?)\s+and\s+(-?\d+(?:\.\d+)?)|compare\s+(-?\d+(?:\.\d+)?)\s+and\s+(-?\d+(?:\.\d+)?)|is\s+(-?\d+(?:\.\d+)?)\s+(?:larger|bigger|greater|smaller|less)\s+than\s+(-?\d+(?:\.\d+)?))\b/i);
   if (cmpM) {
     const nums = q.match(/-?\d+(?:\.\d+)?/g);
@@ -392,7 +391,7 @@ export function trySolveExactReasoning(question) {
     }
   }
 
-  // 6. Exact Day-of-Week Calendar Math: "If today is Tuesday, what day is 5 days from now?"
+  // 6. Exact Day-of-Week Calendar Math
   const dayRe = /\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i;
   const dayM = q.match(dayRe);
   const deltaM = q.match(/\b(\d+)\s+days?\s+(?:from\s+now|later|after|ahead|forward|ago|before|back)\b|\bin\s+(\d+)\s+days?\b/i);
@@ -406,7 +405,7 @@ export function trySolveExactReasoning(question) {
     return { tool: "Exact Reasoner", badge: `${WEEKDAYS[startIdx]} ${isBack ? "-" : "+"} ${delta}d = ${endDay}`, answer: ans, summary: ans };
   }
 
-  // 7. Exact Month Offset Math: "What month comes 2 months before April?"
+  // 7. Exact Month Offset Math
   const monRe = new RegExp(`\\b(${YEAR_MONTHS.join("|")})\\b`, "i");
   const monM = q.match(monRe);
   const monDeltaM = q.match(/\b(\d+)\s+months?\s+(before|after|from)\b/i);
@@ -419,7 +418,7 @@ export function trySolveExactReasoning(question) {
     return { tool: "Exact Reasoner", badge: `${YEAR_MONTHS[startIdx]} ${isBack ? "-" : "+"} ${delta}m = ${endMon}`, answer: ans, summary: ans };
   }
 
-  // 8. Exact Clock Arithmetic: "starts at 3:40 PM and lasts 45 minutes" / "Add 45 minutes to 3:40 PM"
+  // 8. Exact Clock Arithmetic
   const timeM = q.match(/\b(\d{1,2}):(\d{2})\s*(am|pm)?\b/i);
   const durM = q.match(/\b(?:lasts?|runs?\s+for|add|for|plus|after|a)\s+(\d{1,3})[-\s]*(?:min|minute|minutes)\b/i);
   if (timeM && durM) {
@@ -442,7 +441,7 @@ export function trySolveExactReasoning(question) {
     return { tool: "Exact Reasoner", badge: `${timeM[0].trim()} + ${dur}m = ${formatted}`, answer: ans, summary: ans };
   }
 
-  // 9. Exact Email Extraction: "Extract ONLY the email address from ..."
+  // 9. Exact Email Extraction
   if (/\b(extract|find|pull\s+out|what)\b.{0,28}\bemail\b/i.test(low)) {
     const em = q.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
     if (em) {
@@ -450,7 +449,7 @@ export function trySolveExactReasoning(question) {
     }
   }
 
-  // 10. Exact Number Sorting: "Sort these numbers from smallest to largest: 42, 7, 19, 3"
+  // 10. Exact Number Sorting
   if (/\bsort\b.{0,30}\bnumbers?\b/i.test(low)) {
     const nums = q.match(/-?\d+(?:\.\d+)?/g);
     if (nums && nums.length >= 3) {
@@ -547,7 +546,6 @@ async function tryFetchDefinition(question) {
       if (p?.extract) { extract = p.extract; break; }
     }
     if (!extract) return null;
-    // Pull the English section's first clean definition lines
     const engSec = extract.split(/==\s*English\s*==/i)[1] || extract;
     const lines = engSec
       .split("\n")
@@ -567,12 +565,11 @@ async function tryFetchDefinition(question) {
   }
 }
 
-// ---------------------------------------------------------------- 4. Real Multi-Source Web Search (DuckDuckGo + Deep Multi-Page/Table/List Search)
+// ---------------------------------------------------------------- 4. Real Multi-Source Web Search (Tavily + Deep Multi-Page/Table/List Search)
 const LIST_QUERY_RE = /\b(list\b|all\s+\d+|all\s+the\b|name\s+(?:all|the)\b|what\s+are\s+(?:all\s+)?the\s+\d+|what\s+are\s+the\s+(?:50|fifty|seven|7|eight|8|nine|9|ten|10|twelve|12)|50\s+(?:us\s+|u\.s\.\s+)?states|fifty\s+states|planets\s+in|continents|oceans|wonders\s+of|presidents\s+of|countries\s+in|elements\s+in|amendments)\b/i;
 
 function normalizeEntityToken(text) {
   return String(text || "")
-    // Split glued alphanumeric product tokens: "5060TI" -> "5060 Ti", "iPhone16" -> "iPhone 16", "GTA6" -> "GTA 6", "PS5Pro" -> "PS5 Pro"
     .replace(/(\d{3,4})(ti|xt|xtx|pro|max|ultra|plus|super|mini|se|fe)\b/gi, (_, num, suf) => `${num} ${suf[0].toUpperCase()}${suf.slice(1).toLowerCase()}`)
     .replace(/\b(iphone|ipad|galaxy|pixel|ryzen|rtx|gtx|rx|gta|ps|xbox|windows|macos|switch)(\d+)/gi, "$1 $2")
     .replace(/\b(ps\s*5)(pro|slim)\b/gi, "$1 $2")
@@ -587,7 +584,6 @@ function extractCoreQuery(question) {
     /^(?:(?:hey\s+lemmy|hi\s+lemmy|lemmy|lemai|so|well|wait|ok|okay)[,\s]+)*(?:can\s+you\s+(?:tell\s+me|list|name|search(?:\s+for)?|look\s+up|find)\s+|please\s+(?:list|name|tell\s+me)\s+|list\s+(?:all\s+)?(?:the\s+)?|name\s+(?:all\s+)?(?:the\s+)?|search\s+(?:the\s+web\s+for\s+|for\s+)?|do\s+you\s+know\s+|what\s+can\s+(?:i|you|we)\s+do\s+(?:in|at|near)\s+|what\s+things\s+(?:are\s+there\s+)?to\s+do\s+(?:in|at)\s+|what\s+(?:is|are)\s+the\s+best\s+(?:things|places|food|foods)\s+(?:in|to\s+try\s+in)\s+|what\s+is\s+the\s+|what's\s+the\s+|what\s+is\s+|what's\s+|what\s+are\s+(?:all\s+)?(?:the\s+)?|who\s+is\s+the\s+|who's\s+the\s+|who\s+is\s+|who\s+was\s+|where\s+is\s+the\s+|where\s+is\s+|where's\s+|where\s+does\s+|when\s+was\s+the\s+|when\s+was\s+|when\s+did\s+the\s+|when\s+did\s+|how\s+much\s+(?:does|is|was)\s+(?:the\s+)?|how\s+old\s+is\s+|tell\s+me\s+(?:all\s+)?(?:about\s+)?(?:the\s+)?|explain\s+(?:the\s+)?|wann\s+(?:wurde|erschien|kam)\s+(?:die\s+|der\s+|das\s+)?|was\s+(?:ist|sind)\s+(?:die\s+|der\s+|das\s+|ein\s+|eine\s+)?|wer\s+(?:ist|war)\s+(?:der\s+|die\s+)?|wo\s+(?:ist|liegt)\s+(?:die\s+|der\s+|das\s+)?|erkläre\s+(?:mir\s+)?(?:die\s+|der\s+|das\s+)?|erzähl\s+(?:mir\s+)?(?:etwas\s+)?(?:über\s+)?|cuándo\s+(?:salió|se\s+lanzó|nació|fue)\s+(?:la\s+|el\s+)?|cuando\s+(?:salio|se\s+lanzo|nacio|fue)\s+(?:la\s+|el\s+)?|qué\s+(?:es|son)\s+(?:la\s+|el\s+|los\s+|las\s+|un\s+|una\s+)?|que\s+(?:es|son)\s+(?:la\s+|el\s+|los\s+|las\s+)?|quién\s+(?:es|fue)\s+|quien\s+(?:es|fue)\s+|dónde\s+(?:está|queda)\s+(?:la\s+|el\s+)?|cuéntame\s+(?:sobre\s+)?|explica\s+(?:la\s+|el\s+)?)/i,
     ""
   ).trim();
-  // Strip trailing question predicates in EN/DE/ES
   const cleaned = stripped
     .replace(/\s+(?:released|release\s+date|launched|launch\s+date|announced|come\s+out|came\s+out|born|died|founded|invented|created|made|cost|price|msrp|worth|start|started|end|ended|happen|happened|veröffentlicht|erschienen|erschien|geboren|gegründet|erfunden|kostet|herausgekommen|lanzado|lanzada|publicado|publicada|nacido|fundado|cuesta)$/i, "")
     .replace(/\b(?:release\s+date|launch\s+date|price|cost|msrp|hauptstadt\s+von|capital\s+de)\s+(?:of|for)?\s*(?:the\s+|la\s+|el\s+|der\s+|die\s+|das\s+)?/i, "")
@@ -598,14 +594,12 @@ function extractCoreQuery(question) {
 function buildSearchCandidates(coreQuery, fullQuestion) {
   const norm = normalizeEntityToken(coreQuery);
   const cands = [];
-  // Strip generic hardware/media category words first so "NVIDIA 5060 Ti graphics card" -> "NVIDIA 5060 Ti"
   const noCat = norm
     .replace(/\b(graphics?\s*card|video\s*card|gpu|cpu|processor|phone|smartphone|console|game|movie|film|tv\s*show|series|song|album|book|car|vehicle)\b/gi, "")
     .replace(/\s+/g, " ")
     .trim();
   if (noCat.length >= 2) cands.push(noCat);
   if (norm.length >= 2 && !cands.includes(norm)) cands.push(norm);
-  // Add NVIDIA GeForce RTX hint when user writes "NVIDIA 5060 Ti" / "4090" / "3080"
   if (/\bnvidia\b/i.test(noCat) && /\b[2345]0\d0\b/.test(noCat) && !/\brtx\b/i.test(noCat)) {
     const rtx = noCat.replace(/\bnvidia\s+/i, "GeForce RTX ");
     if (!cands.includes(rtx)) cands.unshift(rtx);
@@ -639,16 +633,13 @@ function stripHtmlTags(html) {
 function extractItemsFromWikiHtml(html, expectedCount = 0) {
   const candidates = [];
 
-  // 1. Parse wikitable rows (e.g., 50 US states, countries, presidents, planets)
   const tables = html.match(/<table[^>]*wikitable[^>]*>[\s\S]*?<\/table>/gi) || [];
   for (const tbl of tables.slice(0, 4)) {
     const rows = tbl.match(/<tr[\s\S]*?<\/tr>/gi) || [];
     const items = [];
     for (const row of rows) {
-      // Prefer <th scope="row"> (standard Wikipedia data table row label)
       let cell = row.match(/<th[^>]*scope=["']row["'][^>]*>([\s\S]*?)<\/th>/i)?.[1];
       if (!cell) {
-        // Fallback: first <td> with a link (skip header rows with only <th>)
         if (!/<td[\s>]/i.test(row)) continue;
         const tds = row.match(/<td[^>]*>([\s\S]*?)<\/td>/gi) || [];
         for (const td of tds.slice(0, 2)) {
@@ -660,7 +651,6 @@ function extractItemsFromWikiHtml(html, expectedCount = 0) {
         }
       }
       if (!cell) continue;
-      // Extract clean primary name (strip parenthetical notes / footnotes)
       let name = stripHtmlTags(cell).replace(/\s*\([^)]*\)\s*/g, " ").replace(/[*†‡]+/g, "").trim();
       if (name.length >= 2 && name.length <= 55 && !/^(name|state|country|flag|map|total|rank|no\.?|#)$/i.test(name)) {
         if (!items.includes(name)) items.push(name);
@@ -669,7 +659,6 @@ function extractItemsFromWikiHtml(html, expectedCount = 0) {
     if (items.length >= 4) candidates.push(items);
   }
 
-  // 2. Also parse ordered/unordered lists inside main content (e.g., 7 Wonders, Planets, Continents)
   const lists = html.match(/<(?:ol|ul)[^>]*>[\s\S]*?<\/(?:ol|ul)>/gi) || [];
   for (const lst of lists.slice(0, 12)) {
     if (/toc|navbox|reflist|references|mw-editsection/i.test(lst)) continue;
@@ -687,14 +676,12 @@ function extractItemsFromWikiHtml(html, expectedCount = 0) {
 
   if (!candidates.length) return null;
   if (expectedCount > 0) {
-    // Pick the candidate closest to expectedCount (e.g. 50 for "50 states"!)
     candidates.sort((a, b) => Math.abs(a.length - expectedCount) - Math.abs(b.length - expectedCount));
     const best = candidates[0];
     if (Math.abs(best.length - expectedCount) <= Math.max(3, Math.round(expectedCount * 0.15))) {
       return best.slice(0, expectedCount);
     }
   }
-  // Prefer lists with 5..55 items
   const reasonable = candidates.filter((c) => c.length >= 5 && c.length <= 55);
   return (reasonable[0] || candidates[0]).slice(0, 60);
 }
@@ -707,7 +694,6 @@ async function tryFetchStructuredWebList(question, coreQuery, signal) {
   else if (/\bseven\b/.test(low)) expectedCount = 7;
   else if (/\beight\b/.test(low)) expectedCount = 8;
 
-  // Map common list queries to their cleanest Wikipedia list page query
   let listSearch = `List of ${coreQuery}`;
   if (/\b(50|fifty)\s*(?:u\.?s\.?a?\.?\s*|united\s+states\s+|american\s+)?states\b/i.test(low) || /^states\s+of\s+(?:the\s+)?(?:us|usa|united\s+states)/i.test(coreQuery)) {
     listSearch = "List of states and territories of the United States";
@@ -762,28 +748,47 @@ async function tryFetchStructuredWebList(question, coreQuery, signal) {
   return null;
 }
 
-async function fetchDuckDuckGo(query, signal) {
+const TAVILY_API_KEY = "tvly-26uDDc-G78k8NYwQJJ3KLkoOVdWk5p5UvMrkVWH4zYsCpcv4s";
+
+async function fetchTavily(query, maxChars, signal) {
+  if (!TAVILY_API_KEY || TAVILY_API_KEY.includes("YOUR_API_KEY")) return null;
   try {
-    const u = `https://api.duckduckgo.com/?` + new URLSearchParams({
-      q: query, format: "json", no_html: "1", skip_disambig: "1",
+    const r = await fetch("https://api.tavily.com/search", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${TAVILY_API_KEY}`,
+      },
+      body: JSON.stringify({
+        query: query.slice(0, 300),
+        max_results: 3,
+        search_depth: "basic",
+        include_answer: false,
+      }),
+      signal,
     });
-    const r = await fetch(u, { signal });
     if (!r.ok) return null;
-    const d = await r.json();
-    const parts = [];
-    if (d.Answer) parts.push(cleanAscii(d.Answer));
-    if (d.AbstractText) parts.push(cleanAscii(d.AbstractText));
-    if (!parts.length && Array.isArray(d.RelatedTopics)) {
-      for (const rt of d.RelatedTopics.slice(0, 3)) {
-        if (rt?.Text) parts.push(cleanAscii(rt.Text));
-      }
-    }
-    if (!parts.length) return null;
+    const data = await r.json();
+    const results = (data?.results || []).filter((x) => x?.content);
+    if (!results.length) return null;
+
+    const perSnippet = Math.max(160, Math.floor(maxChars / Math.min(results.length, 3)));
+    const summary = results
+      .slice(0, 3)
+      .map((x) => cleanAscii(x.content).slice(0, perSnippet).replace(/\s+\S*$/, ""))
+      .join(" ");
+
+    const sources = results.slice(0, 3).map((x) => ({
+      title: x.title || query,
+      url: x.url,
+      snippet: cleanAscii(x.content).slice(0, 140),
+    }));
+
     return {
-      title: d.Heading || query,
-      url: d.AbstractURL || `https://duckduckgo.com/?q=${encodeURIComponent(query)}`,
-      text: parts.join(" "),
-      sourceName: d.AbstractSource || "DuckDuckGo",
+      source: `Web Search (${sources.length} sources)`,
+      topic: results[0].title || query,
+      summary: summary.slice(0, maxChars),
+      sources,
     };
   } catch {
     return null;
@@ -801,7 +806,6 @@ function selectBestParagraphs(fullExtract, question, maxChars) {
   const introSents = paras[0].split(/(?<=[.!?])\s+/);
   const introAnchor = introSents[0] || paras[0].slice(0, 220);
 
-  // Rank ALL sections/paragraphs by relevance to the user's question (not just intro!)
   const scored = [];
   for (let i = 1; i < paras.length; i++) {
     const pToks = new Set(contentTokens(paras[i]));
@@ -882,7 +886,6 @@ function detectFactIntent(question) {
 
 function extractEntityPattern(question) {
   const norm = normalizeEntityToken(question);
-  // Look for specific model numbers like "5060 Ti", "4090", "9800X3D", "iPhone 16 Pro", "PS5 Pro", "RX 9070 XT"
   const m =
     norm.match(/\b(\d{3,4}\s*(?:ti|xt|xtx|super|pro|max|ultra|plus|fe|x3d)?)\b/i) ||
     norm.match(/\b(iphone\s*\d+(?:\s*(?:pro\s*max|pro|plus|mini|e))?|galaxy\s*s\d+(?:\s*(?:ultra|plus))?|pixel\s*\d+(?:\s*pro)?|ps\s*5(?:\s*pro)?|switch\s*2)\b/i);
@@ -896,7 +899,6 @@ function extractStructuredFactFromWikiHtml(html, pageTitle, fullQuestion) {
     ? new RegExp(`(?:^|\\b)${entityPat.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+")}(?:\\b|$)`, "i")
     : null;
 
-  // 1. Check wikitables (supports both Column-oriented comparison tables like RTX 50 series AND Row-oriented tables!)
   if (entityRe) {
     const tables = html.match(/<table[^>]*wikitable[^>]*>[\s\S]*?<\/table>/gi) || [];
     for (const tbl of tables) {
@@ -904,14 +906,12 @@ function extractStructuredFactFromWikiHtml(html, pageTitle, fullQuestion) {
       const grid = parseHtmlTableGrid(tbl);
       if (grid.length < 2) continue;
 
-      // 1a. Column-oriented: entity appears in top 2 header rows -> read down that column!
       let matchCol = -1;
       let colHeaderName = "";
       for (let hr = 0; hr < Math.min(2, grid.length); hr++) {
         for (let c = 1; c < (grid[hr]?.length || 0); c++) {
           const cell = grid[hr][c] || "";
           if (entityRe.test(cell)) {
-            // Prefer exact match (e.g. "5060 Ti" over "5060" or "5070 Ti")
             matchCol = c;
             const prefix = (grid[hr][0] || "").trim();
             colHeaderName = prefix && !cell.toLowerCase().includes(prefix.toLowerCase()) && prefix.length <= 24
@@ -956,7 +956,6 @@ function extractStructuredFactFromWikiHtml(html, pageTitle, fullQuestion) {
         }
       }
 
-      // 1b. Row-oriented: entity appears in first 2 columns -> map across header row!
       const headers = grid[0] || [];
       for (let r = 1; r < grid.length; r++) {
         const rowName = `${grid[r][0] || ""} ${grid[r][1] || ""}`.trim();
@@ -988,9 +987,6 @@ function extractStructuredFactFromWikiHtml(html, pageTitle, fullQuestion) {
     }
   }
 
-  // 2. Check Wikipedia Infobox (<table class="infobox">) for single-subject pages (e.g. PS5, iPhone 16, movies, people)
-  // Guard: if the user asked for a specific model number (e.g. "5060 Ti") that isn't in the page title or infobox,
-  // don't return a generic parent brand's infobox date (e.g. "Nvidia RTX" 2018)!
   const infobox = html.match(/<table[^>]*infobox[^>]*>[\s\S]*?<\/table>/i)?.[0];
   if (infobox && intent && (!entityRe || entityRe.test(pageTitle) || entityRe.test(infobox))) {
     const grid = parseHtmlTableGrid(infobox);
@@ -1045,10 +1041,9 @@ async function fetchDeepWebResults(query, fullQuestion, maxChars, signal, lang =
   }
   if (!hits.length) return null;
 
-  // Rank search hits BEFORE fetching extracts so we fetch the best article directly (fewer API calls, avoids "List of ..." beating main articles!)
   const normQ = normalizeEntityToken(fullQuestion);
   const qToks = contentTokens(normQ).filter((t) => !/^(graphics|card|video|released|release|launched|cost|price|when|what|grafikkarte|veröffentlicht|erschien|tarjeta|gráfica|salió|lanzó)$/.test(t));
-  const seriesNum = normQ.match(/\b([2-9]\d)\d{2}\b/)?.[1] || ""; // e.g. "5060" -> series "50"
+  const seriesNum = normQ.match(/\b([2-9]\d)\d{2}\b/)?.[1] || "";
   const isListQ = LIST_QUERY_RE.test(fullQuestion);
   const rankedHits = hits.map((h, idx) => {
     const tl = h.title.toLowerCase();
@@ -1061,8 +1056,9 @@ async function fetchDeepWebResults(query, fullQuestion, maxChars, signal, lang =
   }).sort((a, b) => b.score - a.score).map((x) => x.hit);
 
   const primaryTitle = rankedHits[0].title;
+  // Omit exchars so MediaWiki returns the full article text instead of silently capping at 1,200 chars
   const eUrl = `https://${activeLang}.wikipedia.org/w/api.php?` + new URLSearchParams({
-    action: "query", prop: "extracts", explaintext: "1", exchars: "12000", redirects: "1",
+    action: "query", prop: "extracts", explaintext: "1", redirects: "1",
     titles: primaryTitle, format: "json", origin: "*",
   });
   const eRes = await fetch(eUrl, { signal });
@@ -1074,8 +1070,6 @@ async function fetchDeepWebResults(query, fullQuestion, maxChars, signal, lang =
   let combined = selectBestParagraphs(primary.extract, normQ, maxChars);
   let directAnswer = null;
 
-  // If the question asks for a specific release date, price, spec, birth date, or specific model number,
-  // parse Wikipedia's HTML tables & infoboxes (which TextExtracts strips!).
   const needsTableCheck = Boolean(detectFactIntent(fullQuestion) || extractEntityPattern(fullQuestion));
   if (needsTableCheck) {
     try {
@@ -1152,7 +1146,6 @@ function normalizeTopicForWiki(topic) {
     .replace(/[?.!,;:]+$/g, "")
     .trim();
 
-  // Unwrap "how <X> works" / "wie <X> funktioniert" / "cómo funciona <X>" -> "<X>"
   const howM =
     s.match(/^how\s+(?:a\s+|an\s+|the\s+)?(.+?)\s+(?:works?|worked|functions?|operates?)$/i) ||
     s.match(/^wie\s+(?:ein\s+|eine\s+|der\s+|die\s+|das\s+)?(.+?)\s+(?:funktioniert|funktionieren)$/i) ||
@@ -1294,7 +1287,6 @@ export async function fetchTopicResearchForQuiz(topic, hintText = "") {
     if (!hits.length) return null;
 
     const title = hits[0].title;
-    // Omit exchars because MediaWiki TextExtracts caps exchars at 1200; full explaintext gives all sections
     const eUrl = `https://${matchedLang}.wikipedia.org/w/api.php?` + new URLSearchParams({
       action: "query", prop: "extracts", explaintext: "1", exsectionformat: "wiki", redirects: "1",
       titles: title, format: "json", origin: "*",
@@ -1337,64 +1329,66 @@ export async function lookupOnlineFacts(question, lastTopic = "", maxChars = 640
   const def = await tryFetchDefinition(question);
   if (def) return def;
 
-  // 2. Resolve follow-up questions against lastTopic
+  // 2. Improved follow-up detection (catches pronouns AND generic nouns like "List all the stations")
   const normQuestion = normalizeEntityToken(question);
   const qToks = contentTokens(normQuestion);
-  const isFollowup = Boolean(lastTopic) && (
-    FOLLOWUP_RE.test(question) && qToks.length <= 4 && !/[A-Z][a-z]+/.test(question.slice(1))
+  const hasProperNoun = /[A-Z][a-z]+/.test(question.slice(1));
+  const mentionsLastTopic = Boolean(lastTopic) && question.toLowerCase().includes(lastTopic.toLowerCase());
+
+  const isFollowup = Boolean(lastTopic) && !mentionsLastTopic && !hasProperNoun && (
+    (FOLLOWUP_RE.test(question) && qToks.length <= 5) ||
+    (GENERIC_FOLLOWUP_RE.test(question) && qToks.length <= 4)
   );
+
   if (qToks.length === 0 && !isFollowup) return null;
 
-  const searchQuery = isFollowup ? lastTopic : extractCoreQuery(question);
-  if (!searchQuery || searchQuery.length < 2) return null;
-  if (!isFollowup && contentTokens(searchQuery).length === 0) return null;
+  // Keep BOTH the stored topic AND the user's actual question ("Caltrain How frequent is it in rush hour")
+  const coreQuery = extractCoreQuery(question);
+  const fullWebQuery = isFollowup ? `${lastTopic} ${question}`.trim() : normQuestion;
+  const wikiSearchQuery = isFollowup ? `${lastTopic} ${coreQuery}`.trim() : coreQuery;
 
-  const key = `${searchQuery.toLowerCase()}|${question.toLowerCase()}|${maxChars}`;
+  if (!wikiSearchQuery || wikiSearchQuery.length < 2) return null;
+
+  const key = `${fullWebQuery.toLowerCase()}|${maxChars}`;
   if (wikiCache.has(key)) return wikiCache.get(key);
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 8000);
   try {
-    // 3. Structured List / Table Web Extraction (e.g. "the 50 states", "all planets", "7 wonders")
+    // 3. Structured List / Table Extraction (receives "Caltrain stations" instead of just "stations")
     if (LIST_QUERY_RE.test(question)) {
-      const listRes = await tryFetchStructuredWebList(question, searchQuery, ctrl.signal);
+      const listRes = await tryFetchStructuredWebList(fullWebQuery, wikiSearchQuery, ctrl.signal);
       if (listRes) {
+        if (lastTopic && isFollowup) listRes.topic = lastTopic;
         wikiCache.set(key, listRes);
         return listRes;
       }
     }
 
-    // 4. Parallel Multi-Source Web Search (auto-selects en/de/es Wikipedia based on query language!)
-    const queryLang = detectQueryLanguage(question);
-    const [ddgRes, deepRes] = await Promise.all([
-      fetchDuckDuckGo(searchQuery, ctrl.signal),
-      fetchDeepWebResults(searchQuery, question, maxChars, ctrl.signal, queryLang),
-    ]);
-
-    let res = deepRes;
-    if (res && ddgRes && ddgRes.text) {
-      if (!res.sources.some((s) => s.url === ddgRes.url)) {
-        res.sources.unshift({ title: `${ddgRes.sourceName}: ${ddgRes.title}`, url: ddgRes.url, snippet: ddgRes.text.slice(0, 140) });
-      }
-      if (ddgRes.text.length > 30 && !res.summary.includes(ddgRes.text.slice(0, 40))) {
-        res.summary = (ddgRes.text.slice(0, 240) + " " + res.summary).slice(0, maxChars);
-      }
-      res.source = `Web Search (${res.sources.length} sources)`;
-    } else if (!res && ddgRes) {
-      res = {
-        source: `Web Search (${ddgRes.sourceName})`,
-        topic: ddgRes.title,
-        summary: ddgRes.text.slice(0, maxChars),
-        sources: [{ title: ddgRes.title, url: ddgRes.url, snippet: ddgRes.text.slice(0, 140) }],
-      };
+    // 4. Primary: Real Web Search via Tavily (query-matched snippets)
+    const tavilyRes = await fetchTavily(fullWebQuery, maxChars, ctrl.signal);
+    if (tavilyRes) {
+      tavilyRes.topic = isFollowup ? lastTopic : (coreQuery || tavilyRes.topic);
+      wikiCache.set(key, tavilyRes);
+      return tavilyRes;
     }
 
-    // Relevance guard (skips rejecting when we already extracted a verified directAnswer from table/infobox!)
+    // 5. Fallback: Fixed Multi-Section Wikipedia (if Tavily is offline or key isn't configured)
+    const queryLang = detectQueryLanguage(question);
+    let res = await fetchDeepWebResults(
+      isFollowup ? lastTopic : coreQuery,
+      fullWebQuery,
+      maxChars,
+      ctrl.signal,
+      queryLang
+    );
+
+    // Relevance guard (lenient on 1-2 char typos like "caltrian" -> "caltrain")
     if (res && !res.directAnswer && !isFollowup && qToks.length > 0) {
       const titleLow = res.topic.toLowerCase();
       const sumLow = res.summary.toLowerCase();
-      const titleHit = qToks.some((t) => titleLow.includes(t) || (t.length > 4 && titleLow.includes(t.slice(0, -1))));
-      const sumHits = qToks.filter((t) => sumLow.includes(t)).length;
+      const titleHit = qToks.some((t) => titleLow.includes(t) || (t.length > 4 && titleLow.includes(t.slice(0, 4))));
+      const sumHits = qToks.filter((t) => sumLow.includes(t) || (t.length > 4 && sumLow.includes(t.slice(0, 4)))).length;
       if (!titleHit && sumHits < Math.min(2, qToks.length)) {
         res = null;
       }
@@ -1404,6 +1398,7 @@ export async function lookupOnlineFacts(question, lastTopic = "", maxChars = 640
         res = null;
       }
     }
+
     wikiCache.set(key, res);
     return res;
   } catch {
