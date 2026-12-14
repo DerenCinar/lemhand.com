@@ -1,0 +1,352 @@
+// Custom model registry, curated in-browser Hugging Face (WebGPU/WASM) presets,
+// and local AI server (Ollama / LM Studio / OpenAI-compatible) discovery + streaming client.
+
+const CUSTOM_MODELS_KEY = "lemai_custom_models_v1";
+
+export const BROWSER_MODEL_PRESETS = [
+  {
+    repoId: "onnx-community/Qwen2.5-0.5B-Instruct",
+    name: "Qwen 2.5 0.5B",
+    subtitle: "In-browser WebGPU • Fast Qwen 2.5 (~350 MB)",
+    sizeLabel: "~350 MB",
+    dtype: "q4",
+    tag: "Qwen",
+  },
+  {
+    repoId: "onnx-community/Qwen2.5-1.5B-Instruct",
+    name: "Qwen 2.5 1.5B",
+    subtitle: "In-browser WebGPU • Smart multilingual Qwen (~950 MB)",
+    sizeLabel: "~950 MB",
+    dtype: "q4f16",
+    tag: "Qwen",
+  },
+  {
+    repoId: "onnx-community/Qwen3-0.6B-ONNX",
+    name: "Qwen 3 0.6B",
+    subtitle: "In-browser WebGPU • Latest Qwen 3 compact (~460 MB)",
+    sizeLabel: "~460 MB",
+    dtype: "q4f16",
+    tag: "Qwen",
+  },
+  {
+    repoId: "onnx-community/DeepSeek-R1-Distill-Qwen-1.5B-ONNX",
+    name: "DeepSeek-R1 Qwen 1.5B",
+    subtitle: "In-browser WebGPU • Reasoning Qwen distill (~1.1 GB)",
+    sizeLabel: "~1.1 GB",
+    dtype: "q4f16",
+    tag: "Reasoning",
+  },
+  {
+    repoId: "HuggingFaceTB/SmolLM2-360M-Instruct",
+    name: "SmolLM2 360M",
+    subtitle: "In-browser WebGPU • Ultra-fast lightweight (~240 MB)",
+    sizeLabel: "~240 MB",
+    dtype: "q4",
+    tag: "Fast",
+  },
+  {
+    repoId: "onnx-community/Llama-3.2-1B-Instruct-q4f16",
+    name: "Llama 3.2 1B",
+    subtitle: "In-browser WebGPU • Meta Llama 3.2 1B (~760 MB)",
+    sizeLabel: "~760 MB",
+    dtype: "q4f16",
+    tag: "Llama",
+  },
+];
+
+export const LOCAL_SERVER_PRESETS = [
+  {
+    id: "ollama",
+    label: "Ollama",
+    baseUrl: "http://localhost:11434",
+    placeholderModel: "qwen2.5:7b",
+    hint: "Run with OLLAMA_ORIGINS=* if your browser blocks localhost requests.",
+  },
+  {
+    id: "lmstudio",
+    label: "LM Studio",
+    baseUrl: "http://localhost:1234/v1",
+    placeholderModel: "qwen2.5-7b-instruct",
+    hint: "Enable CORS in LM Studio Developer / Local Server settings.",
+  },
+  {
+    id: "llamacpp",
+    label: "llama.cpp",
+    baseUrl: "http://localhost:8080/v1",
+    placeholderModel: "local-model",
+    hint: "Start llama-server with --port 8080 (OpenAI-compatible API).",
+  },
+  {
+    id: "custom",
+    label: "Custom OpenAI API",
+    baseUrl: "http://localhost:8000/v1",
+    placeholderModel: "Qwen/Qwen2.5-7B-Instruct",
+    hint: "Any local or self-hosted OpenAI-compatible /v1/chat/completions endpoint.",
+  },
+];
+
+export function loadCustomModels() {
+  try {
+    const raw = localStorage.getItem(CUSTOM_MODELS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (m) =>
+        m &&
+        typeof m.id === "string" &&
+        typeof m.name === "string" &&
+        (m.provider === "hf-browser" || m.provider === "local-server")
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomModels(list) {
+  try {
+    localStorage.setItem(CUSTOM_MODELS_KEY, JSON.stringify(list));
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
+
+export function createBrowserModelEntry({ repoId, name, subtitle, sizeLabel, dtype = "q4" }) {
+  const cleanRepo = String(repoId || "").trim().replace(/^https?:\/\/huggingface\.co\//i, "").replace(/\/+$/, "");
+  const fallbackName = cleanRepo.split("/").pop()?.replace(/-ONNX$/i, "").replace(/-Instruct$/i, "") || cleanRepo;
+  const displayName = String(name || "").trim() || fallbackName;
+  const safeDtype = String(dtype || "q4").trim() || "q4";
+  const slug = cleanRepo.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  return {
+    id: `hf:${slug}:${safeDtype}`,
+    name: displayName,
+    subtitle: subtitle || `In-browser WebGPU • ${cleanRepo} (${safeDtype})`,
+    sizeLabel: sizeLabel || "HF ONNX",
+    group: "My Local Models",
+    legacy: false,
+    custom: true,
+    provider: "hf-browser",
+    repoId: cleanRepo,
+    dtype: safeDtype,
+  };
+}
+
+export function createLocalServerModelEntry({ baseUrl, modelId, name, serverLabel = "Local Server", apiKey = "" }) {
+  const cleanUrl = normalizeBaseUrl(baseUrl);
+  const cleanModel = String(modelId || "").trim();
+  const displayName = String(name || "").trim() || cleanModel;
+  const slug = `${cleanUrl}:${cleanModel}`.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 64);
+  const hostShort = cleanUrl.replace(/^https?:\/\//i, "").replace(/\/v1$/i, "");
+  return {
+    id: `local:${slug}`,
+    name: displayName,
+    subtitle: `${serverLabel} • ${hostShort}`,
+    sizeLabel: serverLabel,
+    group: "My Local Models",
+    legacy: false,
+    custom: true,
+    provider: "local-server",
+    baseUrl: cleanUrl,
+    modelId: cleanModel,
+    serverLabel,
+    apiKey: String(apiKey || "").trim(),
+  };
+}
+
+export function normalizeBaseUrl(url) {
+  return String(url || "").trim().replace(/\/+$/, "");
+}
+
+function isOllamaBase(baseUrl) {
+  const u = normalizeBaseUrl(baseUrl).toLowerCase();
+  return u.includes(":11434") && !u.endsWith("/v1");
+}
+
+function formatBytesShort(bytes) {
+  const n = Number(bytes || 0);
+  if (!n || n <= 0) return "";
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)} GB`;
+  return `${Math.round(n / 1e6)} MB`;
+}
+
+export async function discoverLocalServerModels(baseUrl, apiKey = "") {
+  const clean = normalizeBaseUrl(baseUrl);
+  if (!clean) throw new Error("Enter a server URL first.");
+
+  const headers = {};
+  if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
+
+  // Try Ollama native /api/tags first when pointing at Ollama default port
+  if (isOllamaBase(clean)) {
+    try {
+      const res = await fetch(`${clean}/api/tags`, { headers });
+      if (res.ok) {
+        const data = await res.json();
+        const models = Array.isArray(data?.models) ? data.models : [];
+        return models.map((m) => ({
+          modelId: m.name || m.model,
+          name: m.name || m.model,
+          sizeLabel: formatBytesShort(m.size),
+        }));
+      }
+    } catch {
+      // Fall through to OpenAI-compatible /v1/models check
+    }
+  }
+
+  const modelsUrl = clean.endsWith("/v1") ? `${clean}/models` : `${clean}/v1/models`;
+  let res;
+  try {
+    res = await fetch(modelsUrl, { headers });
+  } catch (err) {
+    throw new Error(
+      `Could not reach ${clean}. Make sure your local server is running and CORS is enabled (e.g. OLLAMA_ORIGINS=*).`
+    );
+  }
+  if (!res.ok) {
+    throw new Error(`Server returned HTTP ${res.status} from ${modelsUrl}`);
+  }
+  const data = await res.json();
+  const list = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
+  return list
+    .map((m) => {
+      const id = m.id || m.name || m.model;
+      return id ? { modelId: id, name: id, sizeLabel: formatBytesShort(m.size) } : null;
+    })
+    .filter(Boolean);
+}
+
+export async function streamLocalServerChat({
+  modelEntry,
+  messages,
+  params = {},
+  signal,
+  onToken,
+}) {
+  const clean = normalizeBaseUrl(modelEntry.baseUrl);
+  const useOllamaNative = isOllamaBase(clean);
+  const url = useOllamaNative
+    ? `${clean}/api/chat`
+    : clean.endsWith("/v1")
+      ? `${clean}/chat/completions`
+      : `${clean}/v1/chat/completions`;
+
+  const headers = { "Content-Type": "application/json" };
+  if (modelEntry.apiKey) headers["Authorization"] = `Bearer ${modelEntry.apiKey}`;
+
+  const body = useOllamaNative
+    ? {
+        model: modelEntry.modelId,
+        messages,
+        stream: true,
+        options: {
+          temperature: Number(params.temperature ?? 0.6),
+          top_p: Number(params.topP ?? 0.92),
+          num_predict: Math.max(128, Number(params.maxTokens ?? 512)),
+        },
+      }
+    : {
+        model: modelEntry.modelId,
+        messages,
+        stream: true,
+        temperature: Number(params.temperature ?? 0.6),
+        top_p: Number(params.topP ?? 0.92),
+        max_tokens: Math.max(128, Number(params.maxTokens ?? 512)),
+      };
+
+  let res;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      return { text: "", tokens: 0, tokPerSec: 0, stopped: true };
+    }
+    throw new Error(
+      `Could not connect to ${clean}. Ensure ${modelEntry.serverLabel || "your local server"} is running and allows CORS.`
+    );
+  }
+
+  if (!res.ok) {
+    let errDetail = "";
+    try {
+      errDetail = (await res.text()).slice(0, 200);
+    } catch {
+      /* ignore */
+    }
+    throw new Error(`Local server error (HTTP ${res.status}): ${errDetail || res.statusText}`);
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error("Streaming response body is unavailable.");
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let fullText = "";
+  let tokens = 0;
+  const t0 = performance.now();
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+
+        let jsonStr = line;
+        if (line.startsWith("data:")) {
+          jsonStr = line.slice(5).trim();
+          if (jsonStr === "[DONE]") continue;
+        } else if (!useOllamaNative) {
+          continue;
+        }
+
+        let parsed;
+        try {
+          parsed = JSON.parse(jsonStr);
+        } catch {
+          continue;
+        }
+
+        const delta = useOllamaNative
+          ? parsed?.message?.content || ""
+          : parsed?.choices?.[0]?.delta?.content || "";
+
+        if (delta) {
+          fullText += delta;
+          tokens += 1;
+          const elapsed = Math.max(0.001, (performance.now() - t0) / 1000);
+          onToken?.({
+            text: fullText,
+            tokens,
+            tokPerSec: tokens / elapsed,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      const elapsed = Math.max(0.001, (performance.now() - t0) / 1000);
+      return { text: fullText.trim(), tokens, tokPerSec: tokens / elapsed, stopped: true };
+    }
+    throw err;
+  }
+
+  const elapsed = Math.max(0.001, (performance.now() - t0) / 1000);
+  return {
+    text: fullText.trim(),
+    tokens,
+    tokPerSec: tokens / elapsed,
+    stopped: false,
+  };
+}

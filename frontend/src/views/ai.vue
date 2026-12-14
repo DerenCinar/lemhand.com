@@ -28,6 +28,16 @@ import {
   MODEL_CATALOG,
   resolveSecureLoadConfig,
 } from '../lemai/vault_client.js'
+import {
+  BROWSER_MODEL_PRESETS,
+  LOCAL_SERVER_PRESETS,
+  createBrowserModelEntry,
+  createLocalServerModelEntry,
+  discoverLocalServerModels,
+  loadCustomModels,
+  saveCustomModels,
+  streamLocalServerChat,
+} from '../lemai/custom_models.js'
 import { analyzeCanvasRequest, applyCanvasPostGuard, enrichCanvasSpecWithFacts } from '../lemai/canvas_helper.js'
 import {
   buildDocFromResearch,
@@ -170,14 +180,37 @@ const quizPct = computed(() => {
 })
 
 // Model & loading state (keep 1.5 Mini as fast default on first load; 2.0 Pro available at top of selector!)
-const models = MODEL_CATALOG
-const activeModel = ref(models.find((m) => m.id === 'lemai-1-5-mini') || models[0])
+const builtInModels = MODEL_CATALOG
+const customModels = ref(loadCustomModels())
+const allModels = computed(() => [...builtInModels, ...customModels.value])
+const activeModel = ref(builtInModels.find((m) => m.id === 'lemai-1-5-mini') || builtInModels[0])
 const modelReady = ref(false)
 const loadVisible = ref(true)
 const loadError = ref(false)
 const loadText = ref('Preparing LemAI...')
 const loadPct = ref(4)
 const footStatus = ref('LemAI is a custom AI by LemHand and can make mistakes.')
+
+// Add Model Modal state
+const showAddModelModal = ref(false)
+const addModelTab = ref('browser') // 'browser' | 'server'
+const showCustomHfForm = ref(false)
+const customHfRepo = ref('')
+const customHfName = ref('')
+const customHfDtype = ref('q4')
+const customHfError = ref('')
+
+const serverPresetId = ref('ollama')
+const serverBaseUrl = ref(LOCAL_SERVER_PRESETS[0].baseUrl)
+const serverModelId = ref('')
+const serverDisplayName = ref('')
+const serverApiKey = ref('')
+const serverScanning = ref(false)
+const serverScanError = ref('')
+const discoveredServerModels = ref([])
+
+let hfWorker = null
+let localServerAbort = null
 
 // Generation knobs
 const thinkingLevel = ref('medium')
@@ -1333,8 +1366,8 @@ const rubricChecklist = computed(() => {
   })
 })
 
-const currentModels = computed(() => models.filter((m) => !m.legacy))
-const legacyModels = computed(() => models.filter((m) => m.legacy))
+const currentModels = computed(() => builtInModels.filter((m) => !m.legacy))
+const legacyModels = computed(() => builtInModels.filter((m) => m.legacy))
 
 const activeModelShortName = computed(() => {
   return String(activeModel.value?.name || '1.5 Mini').replace(/^LemAI\s+/i, '')
@@ -1511,7 +1544,7 @@ function persistCurrentChat() {
 function loadSavedChat(chat) {
   if (!chat) return
   if (generating.value) {
-    worker?.postMessage({ type: 'stop' })
+    stopActiveGeneration()
     currentReqId = ++reqCounter
     generating.value = false
   }
@@ -1632,16 +1665,234 @@ function autoGrow() {
   }
 }
 
+function stopActiveGeneration() {
+  worker?.postMessage({ type: 'stop' })
+  hfWorker?.postMessage({ type: 'stop' })
+  if (localServerAbort) {
+    localServerAbort.abort()
+    localServerAbort = null
+  }
+}
+
+function ensureHfWorker() {
+  if (hfWorker) return hfWorker
+  hfWorker = new Worker(new URL('../lemai/hf_worker.js', import.meta.url), { type: 'module' })
+  hfWorker.onmessage = (ev) => {
+    const msg = ev.data || {}
+    if (msg.type === 'progress') {
+      if (msg.id !== activeModel.value?.id) return
+      const pct = Math.min(99, Math.round((msg.loaded / Math.max(1, msg.total)) * 100))
+      loadPct.value = Math.max(2, pct)
+      if (msg.total > 1000) {
+        const mbDone = (msg.loaded / 1e6).toFixed(1)
+        const mbTot = (msg.total / 1e6).toFixed(1)
+        loadText.value =
+          pct >= 99
+            ? `Initializing ${activeModel.value.name}...`
+            : `Downloading ${activeModel.value.name}: ${mbDone} / ${mbTot} MB (${pct}%)`
+      } else {
+        loadText.value = `${msg.phase || 'Loading'} ${activeModel.value.name} (${pct}%)`
+      }
+      return
+    }
+    if (msg.type === 'loaded') {
+      if (msg.id !== activeModel.value?.id) return
+      modelReady.value = true
+      loadError.value = false
+      loadPct.value = 100
+      loadVisible.value = false
+      const engineTag = msg.backend === 'webgpu' ? 'WebGPU Accelerated' : 'Local WASM CPU'
+      footStatus.value = `${activeModel.value.name} • In-Browser (${engineTag}) • Type / for Canvas, Writer & Python tools.`
+      return
+    }
+    if (msg.type === 'token') {
+      if (msg.reqId !== currentReqId || activeMsgIdx < 0 || !messages.value[activeMsgIdx]) return
+      messages.value[activeMsgIdx].text = msg.text
+      messages.value[activeMsgIdx].meta = `${activeModel.value.name} • ${msg.tokPerSec.toFixed(1)} tok/s`
+      scrollToBottom()
+      return
+    }
+    if (msg.type === 'done') {
+      if (msg.reqId !== currentReqId) return
+      const fallback = msg.stopped ? '(stopped)' : '(empty response)'
+      finishGeneration(msg.text || fallback, msg.tokens, msg.tokPerSec)
+      return
+    }
+    if (msg.type === 'error') {
+      if (msg.reqId && msg.reqId === currentReqId) {
+        finishGeneration(`Error: ${msg.message}`, 0, 0, true)
+      } else {
+        loadError.value = true
+        loadText.value = `${activeModel.value.name} unavailable (${msg.message || 'Load failed'})`
+      }
+    }
+  }
+  return hfWorker
+}
+
+function openAddModelModal(initialTab = 'browser') {
+  closePopovers()
+  addModelTab.value = initialTab
+  customHfError.value = ''
+  serverScanError.value = ''
+  showAddModelModal.value = true
+}
+
+function isBrowserPresetAdded(preset) {
+  const entry = createBrowserModelEntry(preset)
+  return customModels.value.some((m) => m.id === entry.id)
+}
+
+function isServerModelAdded(modelId) {
+  const preset = LOCAL_SERVER_PRESETS.find((p) => p.id === serverPresetId.value)
+  const entry = createLocalServerModelEntry({
+    baseUrl: serverBaseUrl.value,
+    modelId,
+    serverLabel: preset?.label || 'Local Server',
+  })
+  return customModels.value.some((m) => m.id === entry.id)
+}
+
+function registerAndSelectCustomModel(entry) {
+  const existing = customModels.value.find((m) => m.id === entry.id)
+  if (!existing) {
+    customModels.value = [...customModels.value, entry]
+    saveCustomModels(customModels.value)
+  }
+  showAddModelModal.value = false
+  selectModel(existing || entry)
+}
+
+function addBrowserPreset(preset) {
+  const entry = createBrowserModelEntry(preset)
+  registerAndSelectCustomModel(entry)
+}
+
+function addCustomHfModel() {
+  const repo = customHfRepo.value.trim()
+  if (!repo || !repo.includes('/')) {
+    customHfError.value = 'Enter a valid Hugging Face model ID (e.g. onnx-community/Qwen2.5-0.5B-Instruct).'
+    return
+  }
+  customHfError.value = ''
+  const entry = createBrowserModelEntry({
+    repoId: repo,
+    name: customHfName.value.trim(),
+    dtype: customHfDtype.value || 'q4',
+  })
+  customHfRepo.value = ''
+  customHfName.value = ''
+  showCustomHfForm.value = false
+  registerAndSelectCustomModel(entry)
+}
+
+function selectServerPreset(preset) {
+  serverPresetId.value = preset.id
+  serverBaseUrl.value = preset.baseUrl
+  serverScanError.value = ''
+  discoveredServerModels.value = []
+}
+
+async function scanLocalServer() {
+  serverScanning.value = true
+  serverScanError.value = ''
+  discoveredServerModels.value = []
+  try {
+    const found = await discoverLocalServerModels(serverBaseUrl.value, serverApiKey.value)
+    discoveredServerModels.value = found
+    if (!found.length) {
+      serverScanError.value = 'Connected, but no models were listed. You can still enter a model ID manually below.'
+    }
+  } catch (err) {
+    serverScanError.value = String(err?.message || err)
+  } finally {
+    serverScanning.value = false
+  }
+}
+
+function addDiscoveredServerModel(item) {
+  const preset = LOCAL_SERVER_PRESETS.find((p) => p.id === serverPresetId.value)
+  const entry = createLocalServerModelEntry({
+    baseUrl: serverBaseUrl.value,
+    modelId: item.modelId,
+    name: item.name,
+    serverLabel: preset?.label || 'Local Server',
+    apiKey: serverApiKey.value,
+  })
+  registerAndSelectCustomModel(entry)
+}
+
+function addManualServerModel() {
+  const url = serverBaseUrl.value.trim()
+  const modelId = serverModelId.value.trim()
+  if (!url) {
+    serverScanError.value = 'Enter a local server URL (e.g. http://localhost:11434).'
+    return
+  }
+  if (!modelId) {
+    serverScanError.value = 'Enter a model name / ID (e.g. qwen2.5:7b).'
+    return
+  }
+  serverScanError.value = ''
+  const preset = LOCAL_SERVER_PRESETS.find((p) => p.id === serverPresetId.value)
+  const entry = createLocalServerModelEntry({
+    baseUrl: url,
+    modelId,
+    name: serverDisplayName.value.trim() || modelId,
+    serverLabel: preset?.label || 'Local Server',
+    apiKey: serverApiKey.value,
+  })
+  serverModelId.value = ''
+  serverDisplayName.value = ''
+  registerAndSelectCustomModel(entry)
+}
+
+function removeCustomModel(m) {
+  const next = customModels.value.filter((item) => item.id !== m.id)
+  customModels.value = next
+  saveCustomModels(next)
+  if (activeModel.value?.id === m.id) {
+    const fallback = builtInModels.find((x) => x.id === 'lemai-1-5-mini') || builtInModels[0]
+    selectModel(fallback)
+  }
+}
+
 async function selectModel(m) {
   closePopovers()
-  if (generating.value && worker) worker.postMessage({ type: 'stop' })
+  if (generating.value) stopActiveGeneration()
   activeModel.value = m
-  modelReady.value = false
   localStorage.setItem('lemai_model', m.id)
+
+  if (m.provider === 'local-server') {
+    modelReady.value = true
+    loadVisible.value = false
+    loadError.value = false
+    loadPct.value = 100
+    footStatus.value = `${m.name} • ${m.serverLabel || 'Local Server'} (${m.baseUrl}) • Type / for Canvas, Writer & Python tools.`
+    return
+  }
+
+  modelReady.value = false
   loadVisible.value = true
   loadError.value = false
   loadPct.value = 4
   loadText.value = `Loading ${m.name} (${m.sizeLabel})...`
+
+  if (m.provider === 'hf-browser') {
+    try {
+      const w = ensureHfWorker()
+      w.postMessage({
+        type: 'load',
+        id: m.id,
+        repoId: m.repoId,
+        dtype: m.dtype || 'q4',
+      })
+    } catch (err) {
+      loadError.value = true
+      loadText.value = `Could not start WebGPU worker for ${m.name}.`
+    }
+    return
+  }
 
   try {
     const loadCfg = await resolveSecureLoadConfig(m)
@@ -1727,7 +1978,7 @@ function downloadWriterDoc() {
 
 function newChat() {
   if (generating.value) {
-    worker?.postMessage({ type: 'stop' })
+    stopActiveGeneration()
     currentReqId = ++reqCounter
     generating.value = false
   }
@@ -1985,7 +2236,7 @@ async function regenerateQuiz() {
 
 async function sendMessage(overrideText = null) {
   if (generating.value) {
-    worker?.postMessage({ type: 'stop' })
+    stopActiveGeneration()
     if (pendingPyResolve) {
       const fn = pendingPyResolve.resolve
       pendingPyResolve = null
@@ -2402,8 +2653,68 @@ async function sendMessage(overrideText = null) {
   let temp = Number(knobTemp.value)
   const recent = chatHistory.slice(-8).map((m) => ({
     role: m.role,
-    text: String(m.text || '').slice(0, 900),
+    text: String(m.text || '').slice(0, 1800),
   }))
+
+  // Route custom in-browser Hugging Face models & local AI servers with structured chat messages
+  if (activeModel.value?.provider === 'hf-browser' || activeModel.value?.provider === 'local-server') {
+    const chatMessages = [
+      {
+        role: 'system',
+        content: ragInfo
+          ? `You are a helpful AI assistant running inside LemAI. Use these verified web facts when answering:\n${ragInfo.summary}`
+          : 'You are a helpful, concise, and accurate AI assistant running inside LemAI.',
+      },
+      ...recent.map((m) => ({
+        role: m.role === 'User' ? 'user' : 'assistant',
+        content: m.text,
+      })),
+    ]
+    const genParams = {
+      temperature: ragInfo ? Math.min(temp, 0.3) : Math.max(temp, 0.45),
+      topP: Number(knobTopP.value),
+      maxTokens: Math.max(384, Number(knobLen.value) * 3),
+    }
+
+    if (activeModel.value.provider === 'hf-browser') {
+      ensureHfWorker().postMessage({
+        type: 'generate',
+        reqId: myReqId,
+        messages: chatMessages,
+        params: genParams,
+      })
+      return
+    }
+
+    // Local Server (Ollama / LM Studio / OpenAI-compatible) streaming
+    localServerAbort = new AbortController()
+    try {
+      const res = await streamLocalServerChat({
+        modelEntry: activeModel.value,
+        messages: chatMessages,
+        params: genParams,
+        signal: localServerAbort.signal,
+        onToken: ({ text, tokPerSec }) => {
+          if (myReqId !== currentReqId || activeMsgIdx < 0 || !messages.value[activeMsgIdx]) return
+          messages.value[activeMsgIdx].text = text
+          messages.value[activeMsgIdx].meta = `${activeModel.value.name} • ${tokPerSec.toFixed(1)} tok/s`
+          scrollToBottom()
+        },
+      })
+      if (myReqId === currentReqId) {
+        const fallback = res.stopped ? '(stopped)' : '(empty response)'
+        finishGeneration(res.text || fallback, res.tokens, res.tokPerSec)
+      }
+    } catch (err) {
+      if (myReqId === currentReqId) {
+        finishGeneration(`Error: ${err?.message || err}`, 0, 0, true)
+      }
+    } finally {
+      localServerAbort = null
+    }
+    return
+  }
+
   let promptLines
   if (ragInfo) {
     const prior = recent.slice(0, -1).slice(-4).map((m) => `${m.role}: ${m.text}`)
@@ -2466,6 +2777,7 @@ function onKeydownDoc(e) {
   if (e.key === 'Escape') {
     closePopovers()
     showDrivePicker.value = false
+    showAddModelModal.value = false
   }
 }
 
@@ -2646,15 +2958,18 @@ onMounted(() => {
   }
 
   const savedId = localStorage.getItem('lemai_model')
-  const initial = models.find((m) => m.id === savedId) || models[0]
+  const initial = allModels.value.find((m) => m.id === savedId) || builtInModels[0]
   selectModel(initial)
 })
 
 onUnmounted(() => {
   document.removeEventListener('click', onDocClick)
   document.removeEventListener('keydown', onKeydownDoc)
+  stopActiveGeneration()
   worker?.terminate()
   worker = null
+  hfWorker?.terminate()
+  hfWorker = null
 })
 </script>
 
@@ -3327,6 +3642,55 @@ onUnmounted(() => {
                   </span>
                 </button>
 
+                <!-- User-added Local & Qwen Models -->
+                <template v-if="customModels.length">
+                  <div class="pop-divider"></div>
+                  <div class="model-section-label">My Local Models</div>
+                  <div
+                    v-for="m in customModels"
+                    :key="m.id"
+                    class="custom-model-row"
+                    :class="{ selected: activeModel.id === m.id }"
+                  >
+                    <button
+                      type="button"
+                      class="model-opt custom-model-btn"
+                      :class="{ selected: activeModel.id === m.id }"
+                      @click="selectModel(m)"
+                    >
+                      <span class="model-opt-check">{{ activeModel.id === m.id ? '✓' : '' }}</span>
+                      <span class="model-opt-info">
+                        <span class="model-opt-title-row">
+                          <strong>{{ m.name }}</strong>
+                          <span class="model-opt-tag">{{ m.provider === 'hf-browser' ? 'WebGPU' : 'Local' }}</span>
+                        </span>
+                        <small>{{ m.subtitle }}</small>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      class="model-opt-del"
+                      title="Remove model"
+                      @click.stop="removeCustomModel(m)"
+                    >×</button>
+                  </div>
+                </template>
+
+                <!-- Add Model Button -->
+                <div class="pop-divider"></div>
+                <button
+                  type="button"
+                  class="add-model-btn"
+                  @click.stop="openAddModelModal('browser')"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round">
+                    <line x1="12" y1="5" x2="12" y2="19"></line>
+                    <line x1="5" y1="12" x2="19" y2="12"></line>
+                  </svg>
+                  <span>Add model</span>
+                  <small>Qwen, Ollama &amp; local AI</small>
+                </button>
+
                 <!-- Collapsible Legacy Models (shown only if legacy entries exist) -->
                 <template v-if="legacyModels.length">
                   <div class="pop-divider"></div>
@@ -3683,6 +4047,237 @@ onUnmounted(() => {
               {{ driveAttachingId === f.id ? 'Reading...' : (f.readable ? 'Attach' : 'Unsupported') }}
             </span>
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Add Local / Qwen Model Modal -->
+    <div v-if="showAddModelModal" class="drive-modal-backdrop" @click="showAddModelModal = false">
+      <div class="drive-modal add-model-modal" role="dialog" aria-modal="true" aria-label="Add AI Model" @click.stop>
+        <div class="drive-modal-head">
+          <div class="drive-modal-title-wrap">
+            <div class="am-head-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+                <path d="M2 17l10 5 10-5"></path>
+                <path d="M2 12l10 5 10-5"></path>
+              </svg>
+            </div>
+            <div>
+              <strong>Add AI Model</strong>
+              <small>Run Qwen &amp; open models locally in-browser or via Ollama / LM Studio</small>
+            </div>
+          </div>
+          <button type="button" class="drive-modal-x" title="Close" @click="showAddModelModal = false">×</button>
+        </div>
+
+        <!-- Tabs: In-Browser vs Local Server -->
+        <div class="am-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            class="am-tab"
+            :class="{ active: addModelTab === 'browser' }"
+            @click="addModelTab = 'browser'"
+          >
+            In-Browser (WebGPU)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="am-tab"
+            :class="{ active: addModelTab === 'server' }"
+            @click="addModelTab = 'server'"
+          >
+            Local Server (Ollama / LM Studio)
+          </button>
+        </div>
+
+        <!-- TAB 1: In-Browser Hugging Face WebGPU / WASM Models -->
+        <div v-if="addModelTab === 'browser'" class="am-body">
+          <div class="am-section-note">
+            Runs 100% locally in your browser with WebGPU (or WASM CPU fallback). Cached automatically after first download.
+          </div>
+
+          <div class="am-preset-list">
+            <div v-for="preset in BROWSER_MODEL_PRESETS" :key="preset.repoId" class="am-preset-row">
+              <div class="am-preset-meta">
+                <div class="am-preset-title-row">
+                  <strong>{{ preset.name }}</strong>
+                  <span class="am-badge">{{ preset.tag }}</span>
+                  <span class="am-size">{{ preset.sizeLabel }}</span>
+                </div>
+                <small>{{ preset.subtitle }}</small>
+              </div>
+              <button
+                type="button"
+                class="am-add-btn"
+                :class="{ added: isBrowserPresetAdded(preset) }"
+                @click="addBrowserPreset(preset)"
+              >
+                {{ isBrowserPresetAdded(preset) ? 'Use' : '+ Add' }}
+              </button>
+            </div>
+          </div>
+
+          <div class="am-divider"></div>
+
+          <button
+            type="button"
+            class="am-expand-btn"
+            @click="showCustomHfForm = !showCustomHfForm"
+          >
+            <span>Add custom Hugging Face ONNX model</span>
+            <span>{{ showCustomHfForm ? '▾' : '▸' }}</span>
+          </button>
+
+          <div v-if="showCustomHfForm" class="am-form">
+            <label class="am-field">
+              <span>Hugging Face Repo ID</span>
+              <input
+                v-model="customHfRepo"
+                type="text"
+                class="drive-search-input"
+                placeholder="e.g. onnx-community/Qwen2.5-Coder-0.5B-Instruct"
+                @keydown.enter.prevent="addCustomHfModel()"
+              />
+            </label>
+            <div class="am-field-row">
+              <label class="am-field">
+                <span>Display Name (optional)</span>
+                <input
+                  v-model="customHfName"
+                  type="text"
+                  class="drive-search-input"
+                  placeholder="e.g. Qwen 2.5 Coder 0.5B"
+                  @keydown.enter.prevent="addCustomHfModel()"
+                />
+              </label>
+              <label class="am-field am-field-sm">
+                <span>Quantization</span>
+                <select v-model="customHfDtype" class="drive-search-input am-select">
+                  <option value="q4">q4 (smallest)</option>
+                  <option value="q4f16">q4f16 (WebGPU)</option>
+                  <option value="q8">q8 (higher quality)</option>
+                  <option value="fp16">fp16</option>
+                </select>
+              </label>
+            </div>
+            <div v-if="customHfError" class="gdrive-err-box">{{ customHfError }}</div>
+            <div class="am-form-actions">
+              <button type="button" class="drive-search-btn am-submit-btn" @click="addCustomHfModel()">
+                Add &amp; Load Model
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: Local AI Server (Ollama / LM Studio / llama.cpp / OpenAI-compatible) -->
+        <div v-else class="am-body">
+          <div class="am-server-pills">
+            <button
+              v-for="sp in LOCAL_SERVER_PRESETS"
+              :key="sp.id"
+              type="button"
+              class="am-server-pill"
+              :class="{ active: serverPresetId === sp.id }"
+              @click="selectServerPreset(sp)"
+            >
+              {{ sp.label }}
+            </button>
+          </div>
+
+          <div class="am-form">
+            <label class="am-field">
+              <span>Local Server URL</span>
+              <div class="am-url-row">
+                <input
+                  v-model="serverBaseUrl"
+                  type="text"
+                  class="drive-search-input"
+                  placeholder="http://localhost:11434"
+                  @keydown.enter.prevent="scanLocalServer()"
+                />
+                <button
+                  type="button"
+                  class="drive-search-btn am-scan-btn"
+                  :disabled="serverScanning"
+                  @click="scanLocalServer()"
+                >
+                  {{ serverScanning ? 'Scanning...' : 'Scan Models' }}
+                </button>
+              </div>
+            </label>
+
+            <div class="am-hint">
+              {{ LOCAL_SERVER_PRESETS.find((p) => p.id === serverPresetId)?.hint }}
+            </div>
+
+            <div v-if="serverScanError" class="gdrive-err-box">{{ serverScanError }}</div>
+
+            <!-- Discovered Models List -->
+            <div v-if="discoveredServerModels.length" class="am-preset-list">
+              <div class="am-found-label">Found {{ discoveredServerModels.length }} local model{{ discoveredServerModels.length === 1 ? '' : 's' }}:</div>
+              <div v-for="item in discoveredServerModels" :key="item.modelId" class="am-preset-row">
+                <div class="am-preset-meta">
+                  <div class="am-preset-title-row">
+                    <strong>{{ item.name }}</strong>
+                    <span v-if="item.sizeLabel" class="am-size">{{ item.sizeLabel }}</span>
+                  </div>
+                  <small>{{ serverBaseUrl }}</small>
+                </div>
+                <button
+                  type="button"
+                  class="am-add-btn"
+                  :class="{ added: isServerModelAdded(item.modelId) }"
+                  @click="addDiscoveredServerModel(item)"
+                >
+                  {{ isServerModelAdded(item.modelId) ? 'Use' : '+ Add' }}
+                </button>
+              </div>
+            </div>
+
+            <div class="am-divider"></div>
+
+            <div class="am-field-row">
+              <label class="am-field">
+                <span>Model ID (manual)</span>
+                <input
+                  v-model="serverModelId"
+                  type="text"
+                  class="drive-search-input"
+                  :placeholder="LOCAL_SERVER_PRESETS.find((p) => p.id === serverPresetId)?.placeholderModel || 'qwen2.5:7b'"
+                  @keydown.enter.prevent="addManualServerModel()"
+                />
+              </label>
+              <label class="am-field">
+                <span>Display Name (optional)</span>
+                <input
+                  v-model="serverDisplayName"
+                  type="text"
+                  class="drive-search-input"
+                  placeholder="e.g. Qwen 2.5 7B Local"
+                  @keydown.enter.prevent="addManualServerModel()"
+                />
+              </label>
+            </div>
+
+            <label class="am-field">
+              <span>API Key (optional, if your endpoint requires auth)</span>
+              <input
+                v-model="serverApiKey"
+                type="password"
+                class="drive-search-input"
+                placeholder="Leave blank for Ollama / LM Studio"
+              />
+            </label>
+
+            <div class="am-form-actions">
+              <button type="button" class="drive-search-btn am-submit-btn" @click="addManualServerModel()">
+                Add Local Server Model
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -6326,5 +6921,336 @@ onUnmounted(() => {
   .exit-btn { width: 38px; height: 38px; }
   .model-popover { right: 0; width: min(290px, 100%); }
   .bubble-stack { max-width: 90%; }
+}
+
+/* ---------- Custom Local Models & Add Model Modal ---------- */
+.model-section-label {
+  padding: 4px 10px 2px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.custom-model-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 9px;
+}
+.custom-model-row:hover,
+.custom-model-row.selected {
+  background: var(--bg-pill-hover);
+}
+.custom-model-btn {
+  flex: 1;
+  min-width: 0;
+  background: transparent !important;
+}
+.custom-model-btn:hover,
+.custom-model-btn.selected {
+  background: transparent !important;
+}
+.model-opt-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+}
+.model-opt-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(41, 182, 224, 0.16);
+  color: #38bdf8;
+  flex-shrink: 0;
+}
+.model-opt-del {
+  width: 24px !important;
+  height: 24px !important;
+  margin-right: 4px !important;
+  padding: 0 !important;
+  border: none !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+.model-opt-del:hover {
+  opacity: 1;
+  background: rgba(239, 68, 68, 0.16) !important;
+  color: #f87171 !important;
+}
+
+.add-model-btn {
+  width: 100% !important;
+  height: auto !important;
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  padding: 7px 10px !important;
+  margin: 0 !important;
+  border-radius: 9px !important;
+  border: 1px dashed var(--border) !important;
+  background: transparent !important;
+  color: var(--accent-bright) !important;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.add-model-btn:hover {
+  background: var(--bg-pill-hover) !important;
+  border-color: var(--accent-bright) !important;
+}
+.add-model-btn small {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.add-model-modal {
+  width: min(580px, 100%);
+  max-height: min(86vh, 680px);
+}
+.am-head-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, rgba(38, 169, 156, 0.22), rgba(41, 182, 224, 0.22));
+  color: #38bdf8;
+  flex-shrink: 0;
+}
+.am-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 10px 16px 0;
+  border-bottom: 1px solid var(--border);
+}
+.am-tab {
+  padding: 8px 14px !important;
+  margin: 0 !important;
+  border: none !important;
+  border-bottom: 2px solid transparent !important;
+  border-radius: 8px 8px 0 0 !important;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.am-tab:hover {
+  color: var(--text) !important;
+}
+.am-tab.active {
+  color: var(--text) !important;
+  border-bottom-color: #29b6e0 !important;
+}
+
+.am-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.am-section-note {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+.am-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.am-preset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.am-preset-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.am-preset-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.am-preset-meta strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.am-preset-meta small {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.am-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(38, 169, 156, 0.18);
+  color: #2dd4bf;
+}
+.am-size {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.am-add-btn {
+  padding: 6px 12px !important;
+  margin: 0 !important;
+  border-radius: 9px !important;
+  border: 1px solid rgba(41, 182, 224, 0.4) !important;
+  background: rgba(41, 182, 224, 0.14) !important;
+  color: #38bdf8 !important;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.am-add-btn:hover {
+  background: rgba(41, 182, 224, 0.25) !important;
+}
+.am-add-btn.added {
+  border-color: var(--border) !important;
+  background: var(--bg-pill) !important;
+  color: var(--text) !important;
+}
+
+.am-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 0;
+}
+.am-expand-btn {
+  width: 100% !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  padding: 7px 10px !important;
+  margin: 0 !important;
+  border-radius: 9px !important;
+  border: 1px solid var(--border) !important;
+  background: transparent !important;
+  color: var(--text) !important;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.am-expand-btn:hover {
+  background: var(--bg-pill-hover) !important;
+}
+
+.am-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.am-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+.am-field > span {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.am-field-row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.am-field-sm {
+  flex: 0 0 150px;
+}
+.am-select {
+  height: 36px;
+}
+.am-url-row {
+  display: flex;
+  gap: 8px;
+}
+.am-scan-btn {
+  height: 36px;
+  white-space: nowrap;
+}
+.am-submit-btn {
+  height: 36px;
+  padding: 0 16px !important;
+}
+.am-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+.am-server-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.am-server-pill {
+  padding: 5px 11px !important;
+  margin: 0 !important;
+  border-radius: 999px !important;
+  border: 1px solid var(--border) !important;
+  background: var(--bg) !important;
+  color: var(--text-muted) !important;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.am-server-pill:hover {
+  color: var(--text) !important;
+}
+.am-server-pill.active {
+  border-color: #29b6e0 !important;
+  background: rgba(41, 182, 224, 0.16) !important;
+  color: #38bdf8 !important;
+}
+.am-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+.am-found-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.add-model-modal .drive-search-input::placeholder {
+  color: var(--text-muted);
+  opacity: 0.72;
 }
 </style>
