@@ -350,3 +350,210 @@ export async function streamLocalServerChat({
     stopped: false,
   };
 }
+
+const LANG_META = {
+  html: { ext: "html", mime: "text/html", label: "HTML", previewable: true },
+  htm: { ext: "html", mime: "text/html", label: "HTML", previewable: true },
+  svg: { ext: "svg", mime: "image/svg+xml", label: "SVG", previewable: true },
+  css: { ext: "css", mime: "text/css", label: "CSS", previewable: false },
+  js: { ext: "js", mime: "text/javascript", label: "JavaScript", previewable: false },
+  javascript: { ext: "js", mime: "text/javascript", label: "JavaScript", previewable: false },
+  jsx: { ext: "jsx", mime: "text/javascript", label: "JSX", previewable: false },
+  ts: { ext: "ts", mime: "text/typescript", label: "TypeScript", previewable: false },
+  typescript: { ext: "ts", mime: "text/typescript", label: "TypeScript", previewable: false },
+  tsx: { ext: "tsx", mime: "text/typescript", label: "TSX", previewable: false },
+  py: { ext: "py", mime: "text/x-python", label: "Python", previewable: false },
+  python: { ext: "py", mime: "text/x-python", label: "Python", previewable: false },
+  json: { ext: "json", mime: "application/json", label: "JSON", previewable: false },
+  cpp: { ext: "cpp", mime: "text/x-c++src", label: "C++", previewable: false },
+  "c++": { ext: "cpp", mime: "text/x-c++src", label: "C++", previewable: false },
+  c: { ext: "c", mime: "text/x-csrc", label: "C", previewable: false },
+  cs: { ext: "cs", mime: "text/plain", label: "C#", previewable: false },
+  csharp: { ext: "cs", mime: "text/plain", label: "C#", previewable: false },
+  java: { ext: "java", mime: "text/x-java-source", label: "Java", previewable: false },
+  rs: { ext: "rs", mime: "text/plain", label: "Rust", previewable: false },
+  rust: { ext: "rs", mime: "text/plain", label: "Rust", previewable: false },
+  go: { ext: "go", mime: "text/plain", label: "Go", previewable: false },
+  sql: { ext: "sql", mime: "application/sql", label: "SQL", previewable: false },
+  sh: { ext: "sh", mime: "text/x-shellscript", label: "Shell", previewable: false },
+  bash: { ext: "sh", mime: "text/x-shellscript", label: "Bash", previewable: false },
+  php: { ext: "php", mime: "text/plain", label: "PHP", previewable: false },
+  rb: { ext: "rb", mime: "text/plain", label: "Ruby", previewable: false },
+  ruby: { ext: "rb", mime: "text/plain", label: "Ruby", previewable: false },
+  swift: { ext: "swift", mime: "text/plain", label: "Swift", previewable: false },
+  kotlin: { ext: "kt", mime: "text/plain", label: "Kotlin", previewable: false },
+  kt: { ext: "kt", mime: "text/plain", label: "Kotlin", previewable: false },
+};
+
+export function getCanvasFileMeta(lang = "html") {
+  const key = String(lang || "html").toLowerCase().trim();
+  return LANG_META[key] || { ext: key && /^[a-z0-9]{1,6}$/.test(key) ? key : "txt", mime: "text/plain", label: key ? key.toUpperCase() : "Code", previewable: false };
+}
+
+function stripThinkBlocks(text) {
+  return String(text || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/<think>[\s\S]*$/gi, "");
+}
+
+function looksLikeRealCode(code, lang, isStreaming = false) {
+  const trimmed = String(code || "").trim();
+  if (!trimmed) return false;
+  const nonEmptyLines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lang === "html" || lang === "htm" || lang === "svg") {
+    return /<(?:!doctype|html|head|body|div|main|section|canvas|svg|script|style|h1|form|button)\b/i.test(trimmed);
+  }
+  if (isStreaming) {
+    return nonEmptyLines.length >= 2 || trimmed.length >= 48;
+  }
+  if (nonEmptyLines.length >= 3 || trimmed.length >= 80) return true;
+  // Allow compact 2-line functions/classes/imports
+  return /\b(function|const|let|var|def|class|import|export|return|public|private|fn|func|SELECT|CREATE)\b/.test(trimmed) && nonEmptyLines.length >= 2;
+}
+
+function combineWebBlocks(htmlCode, cssBlocks = [], jsBlocks = []) {
+  let out = String(htmlCode || "").trim();
+  const css = cssBlocks.join("\n\n").trim();
+  const js = jsBlocks.join("\n\n").trim();
+
+  if (!/<html[\s>]/i.test(out)) {
+    out = `<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n  <title>LemAI Canvas</title>${css ? `\n  <style>\n${css}\n  </style>` : ""}\n</head>\n<body>\n${out}${js ? `\n  <script>\n${js}\n  <\/script>` : ""}\n</body>\n</html>`;
+    return out;
+  }
+
+  if (css) {
+    if (/<\/head>/i.test(out)) {
+      out = out.replace(/<\/head>/i, `<style>\n${css}\n</style>\n</head>`);
+    } else {
+      out = `<style>\n${css}\n</style>\n` + out;
+    }
+  }
+  if (js) {
+    if (/<\/body>/i.test(out)) {
+      out = out.replace(/<\/body>/i, `<script>\n${js}\n<\/script>\n</body>`);
+    } else {
+      out = out + `\n<script>\n${js}\n<\/script>`;
+    }
+  }
+  return out;
+}
+
+function deriveCodeTitle(code, lang, fallback = "Code Canvas") {
+  if (lang === "html" || lang === "htm") {
+    const m = String(code || "").match(/<title[^>]*>([^<]{1,80})<\/title>/i);
+    if (m && m[1].trim()) return m[1].trim();
+    const h1 = String(code || "").match(/<h1[^>]*>([^<]{1,80})<\/h1>/i);
+    if (h1 && h1[1].trim()) return h1[1].trim();
+    return "Web Canvas";
+  }
+  if (lang === "svg") return "SVG Graphic";
+  const fnMatch = String(code || "").match(/(?:def|function|class|fn|func)\s+([A-Za-z_][A-Za-z0-9_]*)/);
+  const meta = getCanvasFileMeta(lang);
+  if (fnMatch && fnMatch[1]) return `${fnMatch[1]}.${meta.ext}`;
+  return `${meta.label} Code` || fallback;
+}
+
+/**
+ * Extracts real code from a custom model's response (streaming or final) for LemAI Canvas.
+ * Combines separate HTML + CSS + JS fenced blocks into one live-previewable document,
+ * or extracts the primary substantive code block (Python, JS, TS, C++, etc.) for the Canvas editor.
+ */
+export function extractCodeForCanvas(rawText, { isStreaming = false, forceCanvas = false } = {}) {
+  const cleaned = stripThinkBlocks(rawText);
+  if (!cleaned.trim()) return null;
+
+  const blocks = [];
+  const closedRe = /```([a-zA-Z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)```/g;
+  let match;
+  let lastIndex = 0;
+  while ((match = closedRe.exec(cleaned)) !== null) {
+    blocks.push({
+      lang: (match[1] || "").toLowerCase().trim(),
+      code: match[2],
+      closed: true,
+    });
+    lastIndex = closedRe.lastIndex;
+  }
+
+  // Also capture an in-progress unclosed fenced block while streaming
+  if (isStreaming) {
+    const tail = cleaned.slice(lastIndex);
+    const openMatch = tail.match(/```([a-zA-Z0-9_+-]*)[ \t]*\r?\n([\s\S]+)$/);
+    if (openMatch) {
+      blocks.push({
+        lang: (openMatch[1] || "").toLowerCase().trim(),
+        code: openMatch[2],
+        closed: false,
+      });
+    }
+  }
+
+  // 1) Check for HTML / SVG web blocks (and combine accompanying CSS/JS blocks!)
+  const htmlBlock = blocks.find(
+    (b) =>
+      b.lang === "html" ||
+      b.lang === "htm" ||
+      (!b.lang && /<(?:!doctype\s+html|html[\s>])/i.test(b.code))
+  );
+  if (htmlBlock && (forceCanvas || looksLikeRealCode(htmlBlock.code, "html", isStreaming))) {
+    const cssBlocks = blocks.filter((b) => b.lang === "css").map((b) => b.code);
+    const jsBlocks = blocks.filter((b) => b.lang === "js" || b.lang === "javascript").map((b) => b.code);
+    const combined = combineWebBlocks(htmlBlock.code, cssBlocks, jsBlocks);
+    return {
+      code: combined,
+      lang: "html",
+      previewable: true,
+      title: deriveCodeTitle(combined, "html"),
+      closed: htmlBlock.closed,
+    };
+  }
+
+  const svgBlock = blocks.find((b) => b.lang === "svg" || (!b.lang && /^\s*<svg[\s>]/i.test(b.code)));
+  if (svgBlock && looksLikeRealCode(svgBlock.code, "svg", isStreaming)) {
+    const wrapped = `<!doctype html>\n<html lang="en">\n<head><meta charset="UTF-8"><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e100f;}</style></head>\n<body>${svgBlock.code.trim()}</body>\n</html>`;
+    return {
+      code: wrapped,
+      lang: "svg",
+      previewable: true,
+      title: "SVG Canvas",
+      closed: svgBlock.closed,
+    };
+  }
+
+  // 2) Fallback: raw un-fenced HTML document
+  const rawHtmlMatch = cleaned.match(/(<!doctype\s+html[\s\S]*?(?:<\/html>|$)|<html[\s>][\s\S]*?(?:<\/html>|$))/i);
+  if (rawHtmlMatch && (forceCanvas || rawHtmlMatch[1].length >= 80)) {
+    const html = rawHtmlMatch[1].trim();
+    return {
+      code: html,
+      lang: "html",
+      previewable: true,
+      title: deriveCodeTitle(html, "html"),
+      closed: /<\/html>/i.test(html),
+    };
+  }
+
+  // 3) Non-HTML substantive code block (Python, JS, TS, C++, Rust, SQL, etc.)
+  const codeCandidates = blocks.filter((b) => {
+    const lang = b.lang || "txt";
+    if (lang === "text" || lang === "markdown" || lang === "md") return false;
+    return looksLikeRealCode(b.code, lang, isStreaming);
+  });
+
+  if (codeCandidates.length) {
+    // Prefer the longest real code block
+    codeCandidates.sort((a, b) => b.code.length - a.code.length);
+    const best = codeCandidates[0];
+    const lang = best.lang || "code";
+    const meta = getCanvasFileMeta(lang);
+    return {
+      code: best.code.trim(),
+      lang,
+      previewable: meta.previewable,
+      title: deriveCodeTitle(best.code, lang),
+      closed: best.closed,
+    };
+  }
+
+  return null;
+}

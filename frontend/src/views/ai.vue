@@ -34,6 +34,8 @@ import {
   createBrowserModelEntry,
   createLocalServerModelEntry,
   discoverLocalServerModels,
+  extractCodeForCanvas,
+  getCanvasFileMeta,
   loadCustomModels,
   saveCustomModels,
   streamLocalServerChat,
@@ -149,7 +151,11 @@ const studioMode = ref(null) // null | 'canvas' | 'writer'
 const canvasTab = ref('preview') // 'preview' | 'code'
 const canvasHtml = ref('')
 const canvasTitle = ref('LemAI Canvas')
+const canvasLang = ref('html')
 const canvasCopied = ref(false)
+const canvasPreviewable = computed(() => getCanvasFileMeta(canvasLang.value).previewable)
+const canvasLangLabel = computed(() => getCanvasFileMeta(canvasLang.value).label)
+let customCanvasForceTurn = false
 
 const writerFormat = ref('Essay')
 const writerTone = ref('Academic')
@@ -1532,6 +1538,7 @@ function persistCurrentChat() {
     })),
     canvasHtml: canvasHtml.value,
     canvasTitle: canvasTitle.value,
+    canvasLang: canvasLang.value,
     writerDoc: writerDoc.value,
   }
   const rest = savedChats.value.filter((c) => c.id !== currentChatId)
@@ -1555,6 +1562,7 @@ function loadSavedChat(chat) {
   chatDocuments = []
   canvasHtml.value = chat.canvasHtml || ''
   canvasTitle.value = chat.canvasTitle || 'LemAI Canvas'
+  canvasLang.value = chat.canvasLang || 'html'
   writerDoc.value = chat.writerDoc || ''
   studioMode.value = null
   activeMode.value = null
@@ -1709,13 +1717,19 @@ function ensureHfWorker() {
       if (msg.reqId !== currentReqId || activeMsgIdx < 0 || !messages.value[activeMsgIdx]) return
       messages.value[activeMsgIdx].text = msg.text
       messages.value[activeMsgIdx].meta = `${activeModel.value.name} • ${msg.tokPerSec.toFixed(1)} tok/s`
+      syncCustomModelCodeToCanvas(msg.text, { isStreaming: true, forceCanvas: customCanvasForceTurn })
       scrollToBottom()
       return
     }
     if (msg.type === 'done') {
       if (msg.reqId !== currentReqId) return
       const fallback = msg.stopped ? '(stopped)' : '(empty response)'
-      finishGeneration(msg.text || fallback, msg.tokens, msg.tokPerSec)
+      const finalText = msg.text || fallback
+      if (!msg.stopped && msg.text) {
+        syncCustomModelCodeToCanvas(msg.text, { isStreaming: false, forceCanvas: customCanvasForceTurn })
+      }
+      customCanvasForceTurn = false
+      finishGeneration(finalText, msg.tokens, msg.tokPerSec)
       return
     }
     if (msg.type === 'error') {
@@ -1937,12 +1951,36 @@ function copyCanvasCode() {
 
 function downloadCanvasHtml() {
   if (!canvasHtml.value) return
-  const blob = new Blob([canvasHtml.value], { type: 'text/html' })
+  const meta = getCanvasFileMeta(canvasLang.value)
+  const slug = (canvasTitle.value || 'lemai-canvas').replace(/[^a-z0-9-_]+/gi, '-').replace(/^-|-$/g, '').toLowerCase() || 'lemai-canvas'
+  const filename = slug.endsWith(`.${meta.ext}`) ? slug : `${slug}.${meta.ext}`
+  const blob = new Blob([canvasHtml.value], { type: meta.mime })
   const a = document.createElement('a')
   a.href = URL.createObjectURL(blob)
-  a.download = 'lemai-canvas.html'
+  a.download = filename
   a.click()
   URL.revokeObjectURL(a.href)
+}
+
+function syncCustomModelCodeToCanvas(rawText, { isStreaming = false, forceCanvas = false } = {}) {
+  if (!permStudioTools.value) return false
+  if (activeModel.value?.provider !== 'hf-browser' && activeModel.value?.provider !== 'local-server') return false
+  const extracted = extractCodeForCanvas(rawText, { isStreaming, forceCanvas })
+  if (!extracted) return false
+
+  canvasHtml.value = extracted.code
+  canvasLang.value = extracted.lang
+  canvasTitle.value = extracted.title
+  studioMode.value = 'canvas'
+  if (isStreaming) {
+    canvasTab.value = 'code'
+  } else {
+    canvasTab.value = extracted.previewable ? 'preview' : 'code'
+  }
+  if (activeMsgIdx >= 0 && messages.value[activeMsgIdx]) {
+    messages.value[activeMsgIdx].studioLink = 'canvas'
+  }
+  return true
 }
 
 function openCanvasTab() {
@@ -2030,6 +2068,7 @@ async function runCanvasGeneration(promptText, myReqId) {
   }
 
   activeCanvasSpec = spec
+  canvasLang.value = 'html'
   canvasTab.value = 'code'
   canvasTitle.value = spec.title || 'LemAI Canvas'
   canvasHtml.value = '<!-- LemAI Canvas is building your webpage... -->'
@@ -2451,6 +2490,8 @@ async function sendMessage(overrideText = null) {
   }
 
   // Route 1: LemAI Canvas (/canvas)
+  const isCustomModel = activeModel.value?.provider === 'hf-browser' || activeModel.value?.provider === 'local-server'
+  customCanvasForceTurn = false
   if (modeForTurn === 'canvas') {
     if (!permStudioTools.value) {
       const denyText = 'LemAI Canvas is currently disabled in Permissions. Open Permissions in the top-right corner and check Canvas, Quiz & Writer Tools to enable it.'
@@ -2460,13 +2501,22 @@ async function sendMessage(overrideText = null) {
       scrollToBottom()
       return
     }
-    generating.value = true
-    await runCanvasGeneration(rawText, myReqId)
-    return
+    if (isCustomModel) {
+      // Let the selected custom model (Qwen / Ollama / LM Studio / HF) use its own coding intelligence!
+      customCanvasForceTurn = true
+      studioMode.value = 'canvas'
+      canvasTab.value = 'code'
+      canvasLang.value = 'html'
+      canvasTitle.value = 'LemAI Canvas'
+    } else {
+      generating.value = true
+      await runCanvasGeneration(rawText, myReqId)
+      return
+    }
   }
 
   // Route 2: Built-In LemAI Writer (auto-triggered on essays/stories/reports/emails/rubrics — responds seamlessly as LemAI!)
-  const autoWriteSpec = !modeForTurn && !turnAttachments.length && permStudioTools.value ? detectWritingRequest(rawText) : null
+  const autoWriteSpec = !modeForTurn && !isCustomModel && !turnAttachments.length && permStudioTools.value ? detectWritingRequest(rawText) : null
   if (modeForTurn === 'writer' || autoWriteSpec) {
     if (modeForTurn === 'writer' && !permStudioTools.value) {
       const denyText = 'LemAI Writer is currently disabled in Permissions. Open Permissions in the top-right corner and check Canvas, Quiz & Writer Tools to enable it.'
@@ -2513,7 +2563,7 @@ async function sendMessage(overrideText = null) {
   generating.value = true
 
   // Route 4: Internal Python Tool-Maker (LemAI-Py -> Sandboxed Pyodide WebAssembly Worker)
-  if (modeForTurn === 'python' || (knobPyTools.value && shouldUsePythonTool(rawText))) {
+  if (modeForTurn === 'python' || (!isCustomModel && knobPyTools.value && shouldUsePythonTool(rawText))) {
     const idx = messages.value.push({
       id: ++reqCounter,
       role: 'assistant',
@@ -2657,14 +2707,15 @@ async function sendMessage(overrideText = null) {
   }))
 
   // Route custom in-browser Hugging Face models & local AI servers with structured chat messages
-  if (activeModel.value?.provider === 'hf-browser' || activeModel.value?.provider === 'local-server') {
+  if (isCustomModel) {
+    const systemPrompt = customCanvasForceTurn
+      ? 'You are an expert software engineer inside LemAI Canvas. Respond with a complete, self-contained, runnable code solution inside a single fenced code block (use ```html with inline CSS and JS for web apps/pages, or the requested language). Keep any explanation brief.'
+      : ragInfo
+        ? `You are a helpful AI assistant running inside LemAI. Use these verified web facts when answering:\n${ragInfo.summary}`
+        : 'You are a helpful, concise, and accurate AI assistant running inside LemAI. When writing code, put the complete code in a properly tagged markdown fenced code block (e.g. ```html, ```python, ```javascript) so LemAI can display it in the Canvas.'
+
     const chatMessages = [
-      {
-        role: 'system',
-        content: ragInfo
-          ? `You are a helpful AI assistant running inside LemAI. Use these verified web facts when answering:\n${ragInfo.summary}`
-          : 'You are a helpful, concise, and accurate AI assistant running inside LemAI.',
-      },
+      { role: 'system', content: systemPrompt },
       ...recent.map((m) => ({
         role: m.role === 'User' ? 'user' : 'assistant',
         content: m.text,
@@ -2673,7 +2724,7 @@ async function sendMessage(overrideText = null) {
     const genParams = {
       temperature: ragInfo ? Math.min(temp, 0.3) : Math.max(temp, 0.45),
       topP: Number(knobTopP.value),
-      maxTokens: Math.max(384, Number(knobLen.value) * 3),
+      maxTokens: customCanvasForceTurn ? 1536 : Math.max(512, Number(knobLen.value) * 4),
     }
 
     if (activeModel.value.provider === 'hf-browser') {
@@ -2688,6 +2739,7 @@ async function sendMessage(overrideText = null) {
 
     // Local Server (Ollama / LM Studio / OpenAI-compatible) streaming
     localServerAbort = new AbortController()
+    const forceCanvasForThisReq = customCanvasForceTurn
     try {
       const res = await streamLocalServerChat({
         modelEntry: activeModel.value,
@@ -2698,14 +2750,20 @@ async function sendMessage(overrideText = null) {
           if (myReqId !== currentReqId || activeMsgIdx < 0 || !messages.value[activeMsgIdx]) return
           messages.value[activeMsgIdx].text = text
           messages.value[activeMsgIdx].meta = `${activeModel.value.name} • ${tokPerSec.toFixed(1)} tok/s`
+          syncCustomModelCodeToCanvas(text, { isStreaming: true, forceCanvas: forceCanvasForThisReq })
           scrollToBottom()
         },
       })
       if (myReqId === currentReqId) {
+        if (!res.stopped && res.text) {
+          syncCustomModelCodeToCanvas(res.text, { isStreaming: false, forceCanvas: forceCanvasForThisReq })
+        }
+        customCanvasForceTurn = false
         const fallback = res.stopped ? '(stopped)' : '(empty response)'
         finishGeneration(res.text || fallback, res.tokens, res.tokPerSec)
       }
     } catch (err) {
+      customCanvasForceTurn = false
       if (myReqId === currentReqId) {
         finishGeneration(`Error: ${err?.message || err}`, 0, 0, true)
       }
@@ -3808,24 +3866,25 @@ onUnmounted(() => {
         <div class="studio-head">
           <div class="studio-title-row">
             <span class="studio-badge canvas">LemAI Canvas</span>
+            <span v-if="canvasLang && canvasLang !== 'html'" class="am-badge">{{ canvasLangLabel }}</span>
             <strong class="studio-doc-title">{{ canvasTitle }}</strong>
           </div>
           <div class="studio-actions">
-            <div class="seg-tabs">
+            <div v-if="canvasPreviewable" class="seg-tabs">
               <button type="button" class="seg-tab" :class="{ active: canvasTab === 'preview' }" @click="canvasTab = 'preview'">Preview</button>
               <button type="button" class="seg-tab" :class="{ active: canvasTab === 'code' }" @click="canvasTab = 'code'">Code</button>
             </div>
             <button type="button" class="studio-btn" @click="copyCanvasCode">{{ canvasCopied ? 'Copied!' : 'Copy' }}</button>
             <button type="button" class="studio-btn" @click="downloadCanvasHtml">Download</button>
             <button type="button" class="studio-btn" :disabled="driveSaving || !canvasHtml" @click="saveCanvasToDrive">Save to Drive</button>
-            <button type="button" class="studio-btn" @click="openCanvasTab">Open</button>
+            <button v-if="canvasPreviewable" type="button" class="studio-btn" @click="openCanvasTab">Open</button>
             <button type="button" class="studio-btn close" title="Close Canvas" @click="studioMode = null">×</button>
           </div>
         </div>
 
         <div class="studio-body">
           <iframe
-            v-if="canvasTab === 'preview'"
+            v-if="canvasPreviewable && canvasTab === 'preview'"
             class="canvas-iframe"
             :srcdoc="canvasHtml || '<body style=&quot;margin:0;height:100vh;display:grid;place-items:center;font-family:system-ui;background:#0e100f;color:#93a39a;&quot;><p>Describe a webpage in chat to render it live here.</p></body>'"
             sandbox="allow-scripts allow-forms allow-modals"
@@ -3836,7 +3895,7 @@ onUnmounted(() => {
             v-model="canvasHtml"
             class="canvas-code-editor"
             spellcheck="false"
-            placeholder="Generated HTML, CSS & JavaScript will appear here — you can edit it directly!"
+            placeholder="Generated code will appear here — you can edit it directly!"
           ></textarea>
         </div>
       </aside>
