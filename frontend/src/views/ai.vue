@@ -31,12 +31,14 @@ import {
 import {
   BROWSER_MODEL_PRESETS,
   LOCAL_SERVER_PRESETS,
+  classifyModelLoadError,
   createBrowserModelEntry,
   createLocalServerModelEntry,
   discoverLocalServerModels,
   extractCodeForCanvas,
   getCanvasFileMeta,
   loadCustomModels,
+  parseThinkingResponse,
   saveCustomModels,
   streamLocalServerChat,
 } from '../lemai/custom_models.js'
@@ -197,6 +199,15 @@ const loadText = ref('Preparing LemAI...')
 const loadPct = ref(4)
 const footStatus = ref('LemAI is a custom AI by LemHand and can make mistakes.')
 
+// First-time Welcome Modal & Model Error Popup state
+const ONBOARD_KEY = 'lemai_onboarded_v1'
+const showWelcomeModal = ref(false)
+const welcomeSelectedModelId = ref('lemai-1-5-mini')
+const welcomeQwenPresets = BROWSER_MODEL_PRESETS.slice(0, 3)
+const modelErrorPopup = ref(null) // { title, message, detail, modelName } | null
+const showErrorDetail = ref(false)
+const isModelLoading = computed(() => !modelReady.value && !loadError.value && !showWelcomeModal.value)
+
 // Add Model Modal state
 const showAddModelModal = ref(false)
 const addModelTab = ref('browser') // 'browser' | 'server'
@@ -228,20 +239,33 @@ const knobLen = ref(150)
 const knobRag = ref(_savedPerms.webSearch ?? true)
 const knobPyTools = ref(_savedPerms.python ?? true)
 
+function getCurrentPermissionsSnapshot() {
+  return {
+    webSearch: knobRag.value,
+    python: knobPyTools.value,
+    files: permFiles.value,
+    studioTools: permStudioTools.value,
+    privacy: permPrivacy.value,
+    gdriveRead: permGDriveRead.value,
+    gdriveWrite: permGDriveWrite.value,
+  }
+}
+
+function applyPermissionsSnapshot(perms) {
+  if (!perms || typeof perms !== 'object') return
+  if (typeof perms.webSearch === 'boolean') knobRag.value = perms.webSearch
+  if (typeof perms.python === 'boolean') knobPyTools.value = perms.python
+  if (typeof perms.files === 'boolean') permFiles.value = perms.files
+  if (typeof perms.studioTools === 'boolean') permStudioTools.value = perms.studioTools
+  if (typeof perms.privacy === 'boolean') permPrivacy.value = perms.privacy
+  if (typeof perms.gdriveRead === 'boolean') permGDriveRead.value = perms.gdriveRead
+  if (typeof perms.gdriveWrite === 'boolean') permGDriveWrite.value = perms.gdriveWrite
+  savePermissions()
+}
+
 function savePermissions() {
   try {
-    localStorage.setItem(
-      PERMS_KEY,
-      JSON.stringify({
-        webSearch: knobRag.value,
-        python: knobPyTools.value,
-        files: permFiles.value,
-        studioTools: permStudioTools.value,
-        privacy: permPrivacy.value,
-        gdriveRead: permGDriveRead.value,
-        gdriveWrite: permGDriveWrite.value,
-      })
-    )
+    localStorage.setItem(PERMS_KEY, JSON.stringify(getCurrentPermissionsSnapshot()))
   } catch { /* ignore */ }
 }
 
@@ -259,6 +283,7 @@ function togglePermission(key) {
     if (permGDriveWrite.value) permGDriveRead.value = true
   }
   savePermissions()
+  if (messages.value.length > 0) persistCurrentChat()
 }
 
 function applyPermissionPreset(preset) {
@@ -280,6 +305,7 @@ function applyPermissionPreset(preset) {
     permGDriveWrite.value = false
   }
   savePermissions()
+  if (messages.value.length > 0) persistCurrentChat()
 }
 
 const enabledPermCount = computed(() => {
@@ -1393,8 +1419,17 @@ const placeholderText = computed(() => {
   if (activeMode.value === 'quiz') return 'Ask LemAI Quiz'
   if (activeMode.value === 'writer') return 'Ask LemAI Writer'
   if (activeMode.value === 'python') return 'Ask LemAI Python'
+  if (isModelLoading.value) return `Loading ${activeModel.value?.name || 'model'} (${loadPct.value}%) — chat unlocks when ready...`
+  if (loadError.value && !modelReady.value) return `${activeModel.value?.name || 'Model'} failed to load — choose another model`
   return 'Ask LemAI'
 })
+
+function getMsgParts(msg) {
+  if (!msg || msg.role !== 'assistant') {
+    return { hasThink: false, isThinking: false, thought: '', answer: msg?.text || '' }
+  }
+  return parseThinkingResponse(msg.text || '')
+}
 
 const isComposerMultiline = ref(false)
 
@@ -1540,6 +1575,7 @@ function persistCurrentChat() {
     canvasTitle: canvasTitle.value,
     canvasLang: canvasLang.value,
     writerDoc: writerDoc.value,
+    permissions: getCurrentPermissionsSnapshot(),
   }
   const rest = savedChats.value.filter((c) => c.id !== currentChatId)
   savedChats.value = [snapshot, ...rest].slice(0, 30)
@@ -1564,6 +1600,9 @@ function loadSavedChat(chat) {
   canvasTitle.value = chat.canvasTitle || 'LemAI Canvas'
   canvasLang.value = chat.canvasLang || 'html'
   writerDoc.value = chat.writerDoc || ''
+  if (chat.permissions) {
+    applyPermissionsSnapshot(chat.permissions)
+  }
   studioMode.value = null
   activeMode.value = null
   isLanding.value = messages.value.length === 0
@@ -1736,8 +1775,7 @@ function ensureHfWorker() {
       if (msg.reqId && msg.reqId === currentReqId) {
         finishGeneration(`Error: ${msg.message}`, 0, 0, true)
       } else {
-        loadError.value = true
-        loadText.value = `${activeModel.value.name} unavailable (${msg.message || 'Load failed'})`
+        triggerModelLoadError(msg.message || 'Load failed')
       }
     }
   }
@@ -1871,8 +1909,48 @@ function removeCustomModel(m) {
   }
 }
 
+function triggerModelLoadError(rawErr) {
+  modelReady.value = false
+  loadError.value = true
+  loadVisible.value = true
+  const info = classifyModelLoadError(rawErr, activeModel.value?.name || 'Model')
+  loadText.value = `${info.modelName} — ${info.title}`
+  showErrorDetail.value = false
+  modelErrorPopup.value = info
+}
+
+function retryModelLoad() {
+  modelErrorPopup.value = null
+  selectModel(activeModel.value)
+}
+
+function chooseDifferentModelFromError() {
+  modelErrorPopup.value = null
+  closePopovers()
+  showModels.value = true
+}
+
+function completeWelcome() {
+  try {
+    localStorage.setItem(ONBOARD_KEY, '1')
+  } catch { /* ignore */ }
+  savePermissions()
+  showWelcomeModal.value = false
+
+  const chosenId = welcomeSelectedModelId.value
+  const qwenPreset = welcomeQwenPresets.find((p) => p.repoId === chosenId)
+  if (qwenPreset) {
+    const entry = createBrowserModelEntry(qwenPreset)
+    registerAndSelectCustomModel(entry)
+    return
+  }
+  const picked = allModels.value.find((m) => m.id === chosenId) || builtInModels[0]
+  selectModel(picked)
+}
+
 async function selectModel(m) {
   closePopovers()
+  modelErrorPopup.value = null
   if (generating.value) stopActiveGeneration()
   activeModel.value = m
   localStorage.setItem('lemai_model', m.id)
@@ -1902,8 +1980,7 @@ async function selectModel(m) {
         dtype: m.dtype || 'q4',
       })
     } catch (err) {
-      loadError.value = true
-      loadText.value = `Could not start WebGPU worker for ${m.name}.`
+      triggerModelLoadError(err)
     }
     return
   }
@@ -1912,8 +1989,7 @@ async function selectModel(m) {
     const loadCfg = await resolveSecureLoadConfig(m)
     worker?.postMessage({ type: 'load', ...loadCfg })
   } catch (err) {
-    loadError.value = true
-    loadText.value = `Could not initialize ${m.name}. Try refreshing the page.`
+    triggerModelLoadError(err)
   }
 }
 
@@ -1937,7 +2013,8 @@ function finishGeneration(finalText, tokens, tokPerSec, isError = false) {
 }
 
 function copyMessage(msg) {
-  navigator.clipboard?.writeText(msg.text || '')
+  const parts = getMsgParts(msg)
+  navigator.clipboard?.writeText(parts.answer || msg.text || '')
   msg.copied = true
   setTimeout(() => { msg.copied = false }, 1400)
 }
@@ -2836,6 +2913,7 @@ function onKeydownDoc(e) {
     closePopovers()
     showDrivePicker.value = false
     showAddModelModal.value = false
+    modelErrorPopup.value = null
   }
 }
 
@@ -3008,16 +3086,22 @@ onMounted(() => {
       if (msg.reqId && msg.reqId === currentReqId) {
         finishGeneration(`Error: ${msg.message}`, 0, 0, true)
       } else {
-        loadError.value = true
-        const cleanMsg = String(msg.message || 'Download failed').replace(/https?:\/\/\S+/g, 'model vault')
-        loadText.value = `${activeModel.value.name} unavailable (${cleanMsg})`
+        triggerModelLoadError(msg.message || 'Download failed')
       }
     }
   }
 
   const savedId = localStorage.getItem('lemai_model')
-  const initial = allModels.value.find((m) => m.id === savedId) || builtInModels[0]
-  selectModel(initial)
+  const hasOnboarded = localStorage.getItem(ONBOARD_KEY) === '1'
+  const initial = allModels.value.find((m) => m.id === savedId) || builtInModels.find((m) => m.id === 'lemai-1-5-mini') || builtInModels[0]
+  if (!hasOnboarded) {
+    welcomeSelectedModelId.value = initial.id
+    activeModel.value = initial
+    loadVisible.value = false
+    showWelcomeModal.value = true
+  } else {
+    selectModel(initial)
+  }
 })
 
 onUnmounted(() => {
@@ -3521,7 +3605,27 @@ onUnmounted(() => {
                     </div>
                   </details>
 
-                  <div class="bubble" :class="{ streaming: msg.streaming }">{{ msg.text }}</div>
+                  <!-- Collapsible Thought Process (<think>) Dropdown -->
+                  <details
+                    v-if="msg.role === 'assistant' && getMsgParts(msg).hasThink"
+                    class="think-details"
+                    :open="getMsgParts(msg).isThinking && msg.streaming"
+                  >
+                    <summary class="think-summary">
+                      <svg class="think-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z"/>
+                        <path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z"/>
+                      </svg>
+                      <span v-if="getMsgParts(msg).isThinking && msg.streaming" class="think-pulse">Thinking...</span>
+                      <span v-else>Thought process</span>
+                      <span class="think-chev">▾</span>
+                    </summary>
+                    <div class="think-body">{{ getMsgParts(msg).thought || 'Thinking...' }}</div>
+                  </details>
+
+                  <div class="bubble" :class="{ streaming: msg.streaming }">
+                    {{ msg.role === 'assistant' && getMsgParts(msg).hasThink ? (getMsgParts(msg).answer || (getMsgParts(msg).isThinking ? 'Thinking...' : '')) : msg.text }}
+                  </div>
 
                   <div v-if="msg.driveFiles && msg.driveFiles.length" class="drive-chat-files">
                     <button
@@ -3795,8 +3899,30 @@ onUnmounted(() => {
                 </div>
               </div>
 
+              <!-- Clear Model Loading / Error Status Banner above Composer -->
+              <div v-if="isModelLoading && !activeMode" class="composer-status-banner loading" role="status" aria-live="polite">
+                <span class="csb-spinner" aria-hidden="true"></span>
+                <div class="csb-copy">
+                  <strong>Loading {{ activeModel.name }} ({{ loadPct }}%)</strong>
+                  <small>Please wait — chat will unlock as soon as the model is ready.</small>
+                </div>
+                <div class="csb-bar">
+                  <div class="csb-bar-fill" :style="{ width: loadPct + '%' }"></div>
+                </div>
+              </div>
+              <div v-else-if="loadError && !modelReady && !activeMode" class="composer-status-banner error" role="alert">
+                <div class="csb-copy">
+                  <strong>{{ activeModel.name }} couldn't load</strong>
+                  <small>Retry loading or switch to another model to start chatting.</small>
+                </div>
+                <div class="csb-actions">
+                  <button type="button" class="csb-btn" @click.stop="retryModelLoad()">Try Again</button>
+                  <button type="button" class="csb-btn primary" @click.stop="chooseDifferentModelFromError()">Choose Model</button>
+                </div>
+              </div>
+
               <!-- Pill Composer (switches to 2-row rounded card when multiline!) -->
-              <div class="composer-pill" :class="{ 'is-multiline': isComposerMultiline }">
+              <div class="composer-pill" :class="{ 'is-multiline': isComposerMultiline, 'is-loading-locked': (isModelLoading || (loadError && !modelReady)) && !activeMode }">
                 <button
                   type="button"
                   class="plus-btn"
@@ -3821,6 +3947,7 @@ onUnmounted(() => {
                   v-model="inputText"
                   class="composer-input"
                   rows="1"
+                  :disabled="(isModelLoading || (loadError && !modelReady)) && !activeMode"
                   :placeholder="placeholderText"
                   @input="autoGrow"
                   @keydown="handleKeydown"
@@ -4337,6 +4464,165 @@ onUnmounted(() => {
               </button>
             </div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Model Load Error Popup (Sad Laptop + Red X) -->
+    <div v-if="modelErrorPopup" class="drive-modal-backdrop" @click="modelErrorPopup = null">
+      <div class="drive-modal err-popup-modal" role="alertdialog" aria-modal="true" :aria-label="modelErrorPopup.title" @click.stop>
+        <div class="err-popup-body">
+          <div class="sad-laptop-wrap" aria-hidden="true">
+            <svg width="136" height="92" viewBox="0 0 136 92" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <!-- Laptop Screen Frame -->
+              <rect x="14" y="12" width="84" height="56" rx="8" fill="#181c20" stroke="#4b5563" stroke-width="2.5"/>
+              <rect x="20" y="18" width="72" height="44" rx="4" fill="#0f1419"/>
+              <!-- Sad Face on Screen -->
+              <circle cx="44" cy="34" r="3.2" fill="#94a3b8"/>
+              <circle cx="68" cy="34" r="3.2" fill="#94a3b8"/>
+              <path d="M44 50 C49 43, 63 43, 68 50" stroke="#94a3b8" stroke-width="2.8" stroke-linecap="round" fill="none"/>
+              <!-- Laptop Base -->
+              <path d="M6 68 H106 L112 78 C113 80 111.5 82 109.5 82 H2.5 C0.5 82 -1 80 0 78 L6 68 Z" fill="#2b3138" stroke="#4b5563" stroke-width="2"/>
+              <rect x="46" y="72" width="20" height="3.5" rx="1.75" fill="#4b5563"/>
+              <!-- Red X Badge Next to Laptop -->
+              <circle cx="110" cy="30" r="19" fill="#ef4444"/>
+              <circle cx="110" cy="30" r="19" stroke="#fca5a5" stroke-opacity="0.35" stroke-width="3"/>
+              <path d="M102 22 L118 38 M118 22 L102 38" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round"/>
+            </svg>
+          </div>
+
+          <h2 class="err-popup-title">{{ modelErrorPopup.title }}</h2>
+          <p class="err-popup-msg">{{ modelErrorPopup.message }}</p>
+
+          <button
+            v-if="modelErrorPopup.detail"
+            type="button"
+            class="err-detail-toggle"
+            @click="showErrorDetail = !showErrorDetail"
+          >
+            {{ showErrorDetail ? 'Hide technical details ▴' : 'Show technical details ▾' }}
+          </button>
+          <div v-if="showErrorDetail && modelErrorPopup.detail" class="err-detail-box">
+            {{ modelErrorPopup.detail }}
+          </div>
+
+          <div class="err-popup-actions">
+            <button type="button" class="err-btn secondary" @click.stop="chooseDifferentModelFromError()">
+              Choose Different Model
+            </button>
+            <button type="button" class="err-btn primary" @click.stop="retryModelLoad()">
+              Try Again
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- First-Time Welcome Modal (Configure Permissions & Choose Model) -->
+    <div v-if="showWelcomeModal" class="drive-modal-backdrop">
+      <div class="drive-modal welcome-modal" role="dialog" aria-modal="true" aria-label="Welcome to LemAI" @click.stop>
+        <div class="welcome-head">
+          <img :src="lemaiLogo" alt="LemAI" class="welcome-logo" />
+          <div>
+            <h2>Welcome to LemAI</h2>
+            <p>Private, local-first AI by LemHand. Choose your permissions and starting model below.</p>
+          </div>
+        </div>
+
+        <div class="welcome-body">
+          <!-- Step 1: Permissions -->
+          <div class="welcome-section">
+            <div class="welcome-sec-head">
+              <strong>1. Configure Permissions</strong>
+              <div class="welcome-preset-btns">
+                <button type="button" class="welcome-mini-btn" @click="applyPermissionPreset('default')">Balanced</button>
+                <button type="button" class="welcome-mini-btn" @click="applyPermissionPreset('private')">Strict Private</button>
+              </div>
+            </div>
+            <div class="welcome-perm-grid">
+              <label class="welcome-perm-item" @click.prevent="togglePermission('webSearch')">
+                <input type="checkbox" :checked="knobRag" tabindex="-1" />
+                <span>
+                  <strong>Live Web Search</strong>
+                  <small>Look up live facts &amp; weather</small>
+                </span>
+              </label>
+              <label class="welcome-perm-item" @click.prevent="togglePermission('python')">
+                <input type="checkbox" :checked="knobPyTools" tabindex="-1" />
+                <span>
+                  <strong>Python Sandbox</strong>
+                  <small>Run local Pyodide math &amp; code</small>
+                </span>
+              </label>
+              <label class="welcome-perm-item" @click.prevent="togglePermission('files')">
+                <input type="checkbox" :checked="permFiles" tabindex="-1" />
+                <span>
+                  <strong>File Uploads</strong>
+                  <small>Read PDFs, Docs &amp; code files</small>
+                </span>
+              </label>
+              <label class="welcome-perm-item" @click.prevent="togglePermission('studioTools')">
+                <input type="checkbox" :checked="permStudioTools" tabindex="-1" />
+                <span>
+                  <strong>Canvas, Quiz &amp; Writer</strong>
+                  <small>Interactive code &amp; study panes</small>
+                </span>
+              </label>
+              <label class="welcome-perm-item" @click.prevent="togglePermission('privacy')">
+                <input type="checkbox" :checked="permPrivacy" tabindex="-1" />
+                <span>
+                  <strong>Private Mode</strong>
+                  <small>Don't save chats to history</small>
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Step 2: Choose Model -->
+          <div class="welcome-section">
+            <div class="welcome-sec-head">
+              <strong>2. Choose Your Starting Model</strong>
+              <small class="welcome-sec-hint">You can switch or add Ollama/local models anytime</small>
+            </div>
+            <div class="welcome-model-grid">
+              <button
+                v-for="m in currentModels"
+                :key="m.id"
+                type="button"
+                class="welcome-model-card"
+                :class="{ selected: welcomeSelectedModelId === m.id }"
+                @click="welcomeSelectedModelId = m.id"
+              >
+                <div class="wm-top">
+                  <strong>{{ m.name }}</strong>
+                  <span class="am-size">{{ m.sizeLabel }}</span>
+                </div>
+                <small>{{ m.subtitle }}</small>
+              </button>
+
+              <button
+                v-for="q in welcomeQwenPresets"
+                :key="q.repoId"
+                type="button"
+                class="welcome-model-card"
+                :class="{ selected: welcomeSelectedModelId === q.repoId }"
+                @click="welcomeSelectedModelId = q.repoId"
+              >
+                <div class="wm-top">
+                  <strong>{{ q.name }}</strong>
+                  <span class="am-badge">{{ q.tag }}</span>
+                </div>
+                <small>{{ q.subtitle }}</small>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="welcome-foot">
+          <small>Each recent chat will also remember its own permission settings.</small>
+          <button type="button" class="drive-search-btn welcome-start-btn" @click="completeWelcome()">
+            Start with Selected Model →
+          </button>
         </div>
       </div>
     </div>
@@ -7311,5 +7597,370 @@ onUnmounted(() => {
 .add-model-modal .drive-search-input::placeholder {
   color: var(--text-muted);
   opacity: 0.72;
+}
+
+/* ---------- Collapsible <think> Thought Process Dropdown ---------- */
+.think-details {
+  width: 100%;
+  margin-bottom: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-pill);
+  overflow: hidden;
+}
+.think-summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+.think-summary::-webkit-details-marker { display: none; }
+.think-summary:hover { color: var(--text); }
+.think-ico { color: #38bdf8; flex-shrink: 0; }
+.think-chev {
+  margin-left: auto;
+  font-size: 11px;
+  transition: transform 0.16s ease;
+}
+.think-details:not([open]) .think-chev { transform: rotate(-90deg); }
+.think-pulse {
+  color: #38bdf8;
+  animation: thinkPulse 1.3s ease-in-out infinite;
+}
+@keyframes thinkPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+.think-body {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+/* ---------- Clear Model Loading / Error Status Banner ---------- */
+.composer-status-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 13px;
+  margin-bottom: 8px;
+  border-radius: 13px;
+  border: 1px solid var(--border);
+  background: var(--bg-popover);
+  font-size: 12px;
+}
+.composer-status-banner.loading {
+  border-color: rgba(41, 182, 224, 0.35);
+}
+.composer-status-banner.error {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.08);
+}
+.csb-spinner {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid rgba(41, 182, 224, 0.25);
+  border-top-color: #29b6e0;
+  animation: csbSpin 0.85s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes csbSpin {
+  to { transform: rotate(360deg); }
+}
+.csb-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+.csb-copy strong { font-size: 12.5px; color: var(--text); }
+.csb-copy small { font-size: 11px; color: var(--text-muted); }
+.csb-bar {
+  width: 90px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.csb-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #26a99c, #29b6e0);
+  transition: width 0.2s ease;
+}
+.csb-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.csb-btn {
+  padding: 5px 10px !important;
+  margin: 0 !important;
+  border-radius: 8px !important;
+  border: 1px solid var(--border) !important;
+  background: var(--bg-pill) !important;
+  color: var(--text) !important;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.csb-btn.primary {
+  border-color: transparent !important;
+  background: linear-gradient(135deg, #26a99c 0%, #29b6e0 100%) !important;
+  color: #ffffff !important;
+}
+.composer-pill.is-loading-locked {
+  opacity: 0.74;
+}
+.composer-pill.is-loading-locked .composer-input {
+  cursor: not-allowed;
+}
+
+/* ---------- Model Load Error Popup (Sad Laptop + X) ---------- */
+.err-popup-modal {
+  width: min(440px, 100%);
+}
+.err-popup-body {
+  padding: 26px 24px 22px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+.sad-laptop-wrap {
+  margin-bottom: 4px;
+}
+.err-popup-title {
+  margin: 0 !important;
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--text);
+}
+.err-popup-msg {
+  margin: 0 !important;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  max-width: 340px;
+}
+.err-detail-toggle {
+  border: none !important;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 2px 6px !important;
+}
+.err-detail-toggle:hover { color: var(--text) !important; }
+.err-detail-box {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  text-align: left;
+  word-break: break-word;
+  max-height: 96px;
+  overflow-y: auto;
+}
+.err-popup-actions {
+  width: 100%;
+  display: flex;
+  gap: 10px;
+  margin-top: 8px;
+}
+.err-btn {
+  flex: 1;
+  height: 40px;
+  border-radius: 11px !important;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.err-btn.secondary {
+  border: 1px solid var(--border) !important;
+  background: var(--bg-pill) !important;
+  color: var(--text) !important;
+}
+.err-btn.secondary:hover {
+  background: var(--bg-pill-hover) !important;
+}
+.err-btn.primary {
+  border: none !important;
+  background: linear-gradient(135deg, #26a99c 0%, #29b6e0 100%) !important;
+  color: #ffffff !important;
+}
+
+/* ---------- First-Time Welcome Modal ---------- */
+.welcome-modal {
+  width: min(640px, 100%);
+  max-height: min(88vh, 720px);
+}
+.welcome-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 18px 20px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.welcome-logo {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.welcome-head h2 {
+  margin: 0 !important;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text);
+}
+.welcome-head p {
+  margin: 2px 0 0 !important;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.welcome-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.welcome-section {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.welcome-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.welcome-sec-head strong {
+  font-size: 13.5px;
+  color: var(--text);
+}
+.welcome-sec-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.welcome-preset-btns {
+  display: flex;
+  gap: 6px;
+}
+.welcome-mini-btn {
+  padding: 4px 10px !important;
+  margin: 0 !important;
+  border-radius: 999px !important;
+  border: 1px solid var(--border) !important;
+  background: var(--bg) !important;
+  color: var(--text-muted) !important;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.welcome-mini-btn:hover { color: var(--text) !important; }
+.welcome-perm-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 8px;
+}
+.welcome-perm-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  cursor: pointer;
+}
+.welcome-perm-item:hover { border-color: rgba(41, 182, 224, 0.45); }
+.welcome-perm-item input {
+  margin-top: 2px;
+  accent-color: #29b6e0;
+  flex-shrink: 0;
+}
+.welcome-perm-item span {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.welcome-perm-item strong { font-size: 12px; color: var(--text); }
+.welcome-perm-item small { font-size: 10.5px; color: var(--text-muted); line-height: 1.25; }
+
+.welcome-model-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 8px;
+}
+.welcome-model-card {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: flex-start !important;
+  gap: 3px !important;
+  padding: 10px 11px !important;
+  margin: 0 !important;
+  border-radius: 12px !important;
+  border: 1px solid var(--border) !important;
+  background: var(--bg) !important;
+  text-align: left !important;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.welcome-model-card:hover { border-color: rgba(41, 182, 224, 0.5) !important; }
+.welcome-model-card.selected {
+  border-color: #29b6e0 !important;
+  background: rgba(41, 182, 224, 0.12) !important;
+}
+.wm-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.welcome-model-card strong { font-size: 12.5px; color: var(--text); }
+.welcome-model-card small { font-size: 10.5px; color: var(--text-muted); line-height: 1.3; }
+
+.welcome-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 20px;
+  border-top: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.welcome-foot small {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.welcome-start-btn {
+  height: 38px;
+  padding: 0 18px !important;
 }
 </style>

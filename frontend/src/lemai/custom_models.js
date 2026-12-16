@@ -557,3 +557,81 @@ export function extractCodeForCanvas(rawText, { isStreaming = false, forceCanvas
 
   return null;
 }
+
+/**
+ * Splits a model response containing <think>...</think> blocks into
+ * { hasThink, isThinking, thought, answer } for rendering a collapsible dropdown.
+ */
+export function parseThinkingResponse(rawText) {
+  const src = String(rawText || "");
+  if (!/<think>/i.test(src)) {
+    return { hasThink: false, isThinking: false, thought: "", answer: src };
+  }
+
+  const thoughts = [];
+  let isThinking = false;
+  let answer = src.replace(/<think>([\s\S]*?)<\/think>/gi, (_, inner) => {
+    const cleaned = String(inner || "").trim();
+    if (cleaned) thoughts.push(cleaned);
+    return "";
+  });
+
+  // Handle an unclosed <think> tag while the model is still streaming its thoughts
+  const openIdx = answer.search(/<think>/i);
+  if (openIdx !== -1) {
+    isThinking = true;
+    const partial = answer.slice(openIdx + 7).trim();
+    if (partial) thoughts.push(partial);
+    answer = answer.slice(0, openIdx);
+  }
+
+  return {
+    hasThink: true,
+    isThinking,
+    thought: thoughts.join("\n\n").trim(),
+    answer: answer.trim(),
+  };
+}
+
+/**
+ * Classifies a raw model download/load error into a simple, user-friendly title & summary.
+ */
+export function classifyModelLoadError(rawError, modelName = "This model") {
+  const detail = String(rawError?.message || rawError || "Unknown error")
+    .replace(/https?:\/\/\S+/g, "model source")
+    .trim();
+  const low = detail.toLowerCase();
+
+  if (
+    /webgpu|adapter|gpu|shader|float16|f16|dtype|onnx|unsupported|incompatible|not supported|out of memory|oom|allocation|wasm|architecture|model_type|unknown model/i.test(
+      low
+    )
+  ) {
+    return {
+      title: "Model Not Compatible",
+      message: `${modelName} isn't compatible with your browser or device hardware.`,
+      detail,
+      modelName,
+    };
+  }
+
+  if (
+    /fetch|network|offline|cors|404|403|401|500|502|503|timeout|aborted|download|failed to load resource|repo/i.test(
+      low
+    )
+  ) {
+    return {
+      title: "Failed to Download",
+      message: `Couldn't download ${modelName}. Check your internet connection or try another model.`,
+      detail,
+      modelName,
+    };
+  }
+
+  return {
+    title: "Failed to Load",
+    message: `${modelName} couldn't be loaded right now. Try again or pick a different model.`,
+    detail,
+    modelName,
+  };
+}
