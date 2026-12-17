@@ -28,6 +28,7 @@ import {
   MODEL_CATALOG,
   resolveSecureLoadConfig,
 } from '../lemai/vault_client.js'
+import { detectDeviceProfile, pickRecommendedModel, rateModelForDevice } from '../lemai/device_profile.js'
 import {
   BROWSER_MODEL_PRESETS,
   LOCAL_SERVER_PRESETS,
@@ -205,6 +206,40 @@ const showWelcomeModal = ref(false)
 const welcomeStep = ref(1) // 1 = Permissions, 2 = Choose Model
 const welcomeSelectedModelId = ref('lemai-1-5-mini')
 const welcomeQwenPresets = BROWSER_MODEL_PRESETS.slice(0, 3)
+const deviceProfile = ref(null)
+const deviceScanning = ref(true)
+const welcomeUserPicked = ref(false)
+const recommendedKey = computed(() =>
+  pickRecommendedModel(deviceProfile.value, [
+    ...currentModels.value,
+    ...welcomeQwenPresets.map((p) => ({ ...p, provider: 'hf-browser' })),
+  ])
+)
+const recommendedModelName = computed(() => {
+  const k = recommendedKey.value
+  const q = welcomeQwenPresets.find((p) => p.repoId === k)
+  return q?.name || allModels.value.find((m) => m.id === k)?.name || ''
+})
+function getFit(m, isHf = false) {
+  return rateModelForDevice(deviceProfile.value, isHf ? { ...m, provider: 'hf-browser' } : m)
+}
+function pickWelcomeModel(key) {
+  welcomeUserPicked.value = true
+  welcomeSelectedModelId.value = key
+}
+async function runDeviceScan() {
+  deviceScanning.value = true
+  try {
+    deviceProfile.value = await detectDeviceProfile()
+    if (!welcomeUserPicked.value && recommendedKey.value) {
+      welcomeSelectedModelId.value = recommendedKey.value
+    }
+  } catch {
+    deviceProfile.value = null
+  } finally {
+    deviceScanning.value = false
+  }
+}
 const welcomeSelectedModelName = computed(() => {
   const id = welcomeSelectedModelId.value
   const q = welcomeQwenPresets.find((p) => p.repoId === id)
@@ -3106,11 +3141,14 @@ onMounted(() => {
   const initial = allModels.value.find((m) => m.id === savedId) || builtInModels.find((m) => m.id === 'lemai-1-5-mini') || builtInModels[0]
   if (!hasOnboarded) {
     welcomeStep.value = 1
+    welcomeUserPicked.value = false
+    runDeviceScan()
     welcomeSelectedModelId.value = initial.id
     activeModel.value = initial
     loadVisible.value = false
     showWelcomeModal.value = true
   } else {
+    runDeviceScan()
     selectModel(initial)
   }
 })
@@ -4303,6 +4341,7 @@ onUnmounted(() => {
                   <strong>{{ preset.name }}</strong>
                   <span class="am-badge">{{ preset.tag }}</span>
                   <span class="am-size">{{ preset.sizeLabel }}</span>
+                  <span v-if="deviceProfile" class="wm-pill fit" :class="getFit(preset, true).level" :title="getFit(preset, true).note">{{ getFit(preset, true).label }}</span>
                 </div>
                 <small>{{ preset.subtitle }}</small>
               </div>
@@ -4667,6 +4706,34 @@ onUnmounted(() => {
               </div>
             </div>
 
+            <!-- Smart Device Detection Card -->
+            <div class="device-card" :class="deviceProfile ? 'tier-' + deviceProfile.tier : ''">
+              <div v-if="deviceScanning" class="device-scan"><span class="csb-spinner"></span> Checking your device...</div>
+              <template v-else-if="deviceProfile">
+                <div class="device-top">
+                  <div class="device-title">
+                    <strong>Your device: {{ deviceProfile.tierLabel }}</strong>
+                    <small>
+                      {{ deviceProfile.cores ? deviceProfile.cores + ' CPU cores' : 'CPU unknown' }} •
+                      {{ deviceProfile.ramGB ? (deviceProfile.ramCapped ? '8+ GB' : deviceProfile.ramGB + ' GB') + ' memory' : 'memory unknown' }} •
+                      {{ deviceProfile.webgpu ? 'WebGPU ready' + (deviceProfile.gpuName ? ' (' + deviceProfile.gpuName + ')' : '') : 'No WebGPU' }}
+                    </small>
+                  </div>
+                  <button
+                    v-if="recommendedKey && welcomeSelectedModelId !== recommendedKey"
+                    type="button"
+                    class="device-use-btn"
+                    @click="pickWelcomeModel(recommendedKey)"
+                  >
+                    Use {{ recommendedModelName }}
+                  </button>
+                  <span v-else-if="recommendedKey" class="device-ok">✓ Best pick selected</span>
+                </div>
+                <small v-if="deviceProfile.reasons.length" class="device-note">{{ deviceProfile.reasons.join(' • ') }}</small>
+              </template>
+              <small v-else class="device-note">Couldn't read device specs — pick any model below.</small>
+            </div>
+
             <div class="wm-group-label">LemAI Built-in Models</div>
             <div class="welcome-model-grid">
               <button
@@ -4675,12 +4742,13 @@ onUnmounted(() => {
                 type="button"
                 class="welcome-model-card"
                 :class="{ selected: welcomeSelectedModelId === m.id }"
-                @click="welcomeSelectedModelId = m.id"
+                @click="pickWelcomeModel(m.id)"
               >
                 <div class="wm-top">
                   <div class="wm-title-wrap">
                     <strong>{{ m.name }}</strong>
-                    <span v-if="m.id === 'lemai-1-5-mini'" class="wm-rec">Fast Default</span>
+                    <span v-if="recommendedKey === m.id" class="wm-rec best">★ Best for your device</span>
+                    <span v-else-if="m.id === 'lemai-1-5-mini'" class="wm-rec">Fast Default</span>
                   </div>
                   <span class="wm-radio" :class="{ checked: welcomeSelectedModelId === m.id }">
                     <span v-if="welcomeSelectedModelId === m.id">✓</span>
@@ -4689,7 +4757,8 @@ onUnmounted(() => {
                 <small class="wm-sub">{{ m.subtitle }}</small>
                 <div class="wm-meta">
                   <span class="wm-pill">{{ m.sizeLabel }}</span>
-                  <span class="wm-pill subtle">Built-in</span>
+                  <span v-if="deviceProfile" class="wm-pill fit" :class="getFit(m).level">{{ getFit(m).label }}</span>
+                  <span v-else class="wm-pill subtle">Built-in</span>
                 </div>
               </button>
             </div>
@@ -4702,11 +4771,12 @@ onUnmounted(() => {
                 type="button"
                 class="welcome-model-card"
                 :class="{ selected: welcomeSelectedModelId === q.repoId }"
-                @click="welcomeSelectedModelId = q.repoId"
+                @click="pickWelcomeModel(q.repoId)"
               >
                 <div class="wm-top">
                   <div class="wm-title-wrap">
                     <strong>{{ q.name }}</strong>
+                    <span v-if="recommendedKey === q.repoId" class="wm-rec best">★ Best for your device</span>
                   </div>
                   <span class="wm-radio" :class="{ checked: welcomeSelectedModelId === q.repoId }">
                     <span v-if="welcomeSelectedModelId === q.repoId">✓</span>
@@ -4715,7 +4785,8 @@ onUnmounted(() => {
                 <small class="wm-sub">{{ q.subtitle }}</small>
                 <div class="wm-meta">
                   <span class="wm-pill">{{ q.sizeLabel }}</span>
-                  <span class="am-badge">{{ q.tag }}</span>
+                  <span v-if="deviceProfile" class="wm-pill fit" :class="getFit(q, true).level" :title="getFit(q, true).note">{{ getFit(q, true).label }}</span>
+                  <span v-else class="am-badge">{{ q.tag }}</span>
                 </div>
               </button>
             </div>
@@ -8334,6 +8405,40 @@ onUnmounted(() => {
   background: var(--bg-pill);
   color: var(--text-muted);
 }
+.wm-pill.fit.great { background: rgba(38, 169, 156, 0.18); color: #2dd4bf; }
+.wm-pill.fit.ok { background: rgba(251, 191, 36, 0.16); color: #fbbf24; }
+.wm-pill.fit.heavy { background: rgba(239, 68, 68, 0.16); color: #f87171; }
+.wm-rec.best {
+  background: linear-gradient(135deg, rgba(38, 169, 156, 0.3), rgba(41, 182, 224, 0.3));
+  color: #7dd3fc;
+}
+.device-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(41, 182, 224, 0.3);
+  background: rgba(41, 182, 224, 0.07);
+}
+.device-card.tier-low { border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.06); }
+.device-scan { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-muted); }
+.device-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.device-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.device-title strong { font-size: 13px; color: var(--text); }
+.device-title small, .device-note { font-size: 11.5px; color: var(--text-muted); line-height: 1.35; }
+.device-use-btn {
+  padding: 6px 12px !important;
+  margin: 0 !important;
+  border: none !important;
+  border-radius: 9px !important;
+  background: linear-gradient(135deg, #26a99c, #29b6e0) !important;
+  color: #fff !important;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.device-ok { font-size: 12px; font-weight: 700; color: #2dd4bf; }
 .wm-pill.subtle {
   background: transparent;
   border: 1px solid var(--border);
