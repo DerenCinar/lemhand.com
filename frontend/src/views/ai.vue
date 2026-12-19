@@ -203,12 +203,17 @@ const footStatus = ref('LemAI is a custom AI by LemHand and can make mistakes.')
 // First-time Welcome Modal & Model Error Popup state
 const ONBOARD_KEY = 'lemai_onboarded_v1'
 const showWelcomeModal = ref(false)
-const welcomeStep = ref(1) // 1 = Permissions, 2 = Choose Model
+const welcomeStep = ref(1) // 1 = Start, 2 = Permissions, 3 = Model, 4 = Done
 const welcomeSelectedModelId = ref('lemai-1-5-mini')
 const welcomeQwenPresets = BROWSER_MODEL_PRESETS.slice(0, 3)
 const deviceProfile = ref(null)
 const deviceScanning = ref(true)
 const welcomeUserPicked = ref(false)
+const showWelcomeModelList = ref(false)
+const welcomeModelOptions = computed(() => [
+  ...currentModels.value.map((m) => ({ key: m.id, name: m.name })),
+  ...welcomeQwenPresets.map((p) => ({ key: p.repoId, name: p.name })),
+])
 const recommendedKey = computed(() =>
   pickRecommendedModel(deviceProfile.value, [
     ...currentModels.value,
@@ -3141,6 +3146,7 @@ onMounted(() => {
   const initial = allModels.value.find((m) => m.id === savedId) || builtInModels.find((m) => m.id === 'lemai-1-5-mini') || builtInModels[0]
   if (!hasOnboarded) {
     welcomeStep.value = 1
+    showWelcomeModelList.value = false
     welcomeUserPicked.value = false
     runDeviceScan()
     welcomeSelectedModelId.value = initial.id
@@ -4568,260 +4574,98 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- First-Time Welcome Modal (Polished 2-Step Onboarding) -->
+    <!-- First-Time Setup Card -->
     <div v-if="showWelcomeModal" class="drive-modal-backdrop welcome-backdrop">
-      <div class="drive-modal welcome-modal" role="dialog" aria-modal="true" aria-label="Welcome to LemAI" @click.stop>
-        <!-- Ambient Hero Header -->
-        <div class="welcome-hero">
-          <div class="welcome-hero-glow" aria-hidden="true"></div>
-          <div class="welcome-hero-top">
-            <div class="welcome-logo-ring">
-              <img :src="lemaiLogo" alt="LemAI" class="welcome-logo" />
-            </div>
-            <div class="welcome-hero-text">
-              <span class="welcome-eyebrow">LemHand • Local-First AI</span>
-              <h2>Welcome to LemAI</h2>
-              <p>Private AI that runs directly on your device. Let's set up your workspace in two quick steps.</p>
-            </div>
+      <div class="setup-card" role="dialog" aria-modal="true" aria-label="LemAI setup" @click.stop>
+        <button type="button" class="setup-x" title="Skip setup" @click="completeWelcome()">
+          <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" aria-hidden="true"><path d="M3 3 L29 29 M29 3 L3 29"/></svg>
+        </button>
+
+        <!-- Step 1: Get Started -->
+        <template v-if="welcomeStep === 1">
+          <div class="setup-main">
+            <h2 class="setup-title">Lets get started</h2>
+            <p class="setup-sub">Set up LemAI for you</p>
           </div>
-
-          <!-- Interactive 2-Step Progress Pills -->
-          <div class="welcome-stepper" role="tablist" aria-label="Setup steps">
-            <button
-              type="button"
-              role="tab"
-              class="ws-step"
-              :class="{ active: welcomeStep === 1, done: welcomeStep > 1 }"
-              @click="welcomeStep = 1"
-            >
-              <span class="ws-num">{{ welcomeStep > 1 ? '✓' : '1' }}</span>
-              <span>Permissions</span>
-            </button>
-            <span class="ws-line" :class="{ filled: welcomeStep > 1 }" aria-hidden="true"></span>
-            <button
-              type="button"
-              role="tab"
-              class="ws-step"
-              :class="{ active: welcomeStep === 2 }"
-              @click="welcomeStep = 2"
-            >
-              <span class="ws-num">2</span>
-              <span>Starting Model</span>
-            </button>
+          <div class="setup-actions">
+            <button type="button" class="setup-btn green" @click="welcomeStep = 2">Next</button>
+            <button type="button" class="setup-btn gray" @click="completeWelcome()">Skip Setup</button>
           </div>
-        </div>
+        </template>
 
-        <div class="welcome-body">
-          <!-- STEP 1: PERMISSIONS -->
-          <div v-if="welcomeStep === 1" class="welcome-pane">
-            <div class="welcome-sec-head">
-              <div>
-                <strong>Choose what LemAI can access</strong>
-                <small class="welcome-sec-hint">Each recent chat saves its own permissions automatically.</small>
-              </div>
-              <div class="welcome-seg" role="group" aria-label="Permission presets">
-                <button
-                  type="button"
-                  class="welcome-seg-btn"
-                  :class="{ active: welcomePresetMode === 'default' }"
-                  @click="applyPermissionPreset('default')"
-                >
-                  Balanced
-                </button>
-                <button
-                  type="button"
-                  class="welcome-seg-btn"
-                  :class="{ active: welcomePresetMode === 'private' }"
-                  @click="applyPermissionPreset('private')"
-                >
-                  Strict Private
-                </button>
-              </div>
-            </div>
-
-            <div class="welcome-perm-list">
-              <button type="button" class="wp-row" :class="{ on: knobRag }" @click="togglePermission('webSearch')">
-                <span class="wp-ico teal" aria-hidden="true">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-                </span>
-                <span class="wp-copy">
-                  <strong>Live Web Search</strong>
-                  <small>Look up current facts, news, and weather when needed</small>
-                </span>
-                <span class="wp-switch" :class="{ on: knobRag }" aria-hidden="true"><span class="wp-knob"></span></span>
-              </button>
-
-              <button type="button" class="wp-row" :class="{ on: knobPyTools }" @click="togglePermission('python')">
-                <span class="wp-ico cyan" aria-hidden="true">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-                </span>
-                <span class="wp-copy">
-                  <strong>Python Sandbox</strong>
-                  <small>Execute local Pyodide code for exact math and data tasks</small>
-                </span>
-                <span class="wp-switch" :class="{ on: knobPyTools }" aria-hidden="true"><span class="wp-knob"></span></span>
-              </button>
-
-              <button type="button" class="wp-row" :class="{ on: permFiles }" @click="togglePermission('files')">
-                <span class="wp-ico blue" aria-hidden="true">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-                </span>
-                <span class="wp-copy">
-                  <strong>File Uploads</strong>
-                  <small>Attach and analyze PDFs, Word docs, spreadsheets, and code</small>
-                </span>
-                <span class="wp-switch" :class="{ on: permFiles }" aria-hidden="true"><span class="wp-knob"></span></span>
-              </button>
-
-              <button type="button" class="wp-row" :class="{ on: permStudioTools }" @click="togglePermission('studioTools')">
-                <span class="wp-ico violet" aria-hidden="true">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="12" y1="3" x2="12" y2="21"/></svg>
-                </span>
-                <span class="wp-copy">
-                  <strong>Canvas, Quiz &amp; Writer</strong>
-                  <small>Split-screen live code previews, study quizzes, and writing studio</small>
-                </span>
-                <span class="wp-switch" :class="{ on: permStudioTools }" aria-hidden="true"><span class="wp-knob"></span></span>
-              </button>
-
-              <button type="button" class="wp-row" :class="{ on: permPrivacy }" @click="togglePermission('privacy')">
-                <span class="wp-ico amber" aria-hidden="true">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-                </span>
-                <span class="wp-copy">
-                  <strong>Private Mode</strong>
-                  <small>Keep conversations ephemeral — don't save to Recent Chats</small>
-                </span>
-                <span class="wp-switch" :class="{ on: permPrivacy }" aria-hidden="true"><span class="wp-knob"></span></span>
+        <!-- Step 2: Permissions -->
+        <template v-else-if="welcomeStep === 2">
+          <div class="setup-main">
+            <h2 class="setup-title">You control the AI</h2>
+            <p class="setup-sub">Choose permissions for your AI</p>
+            <div class="setup-stack">
+              <button type="button" class="setup-btn" :class="knobRag ? 'green' : 'gray'" @click="togglePermission('webSearch')">Web Search</button>
+              <button type="button" class="setup-btn" :class="knobPyTools ? 'green' : 'gray'" @click="togglePermission('python')">Python for Math</button>
+              <button type="button" class="setup-btn" :class="permFiles ? 'green' : 'gray'" @click="togglePermission('files')">Read Files &amp; PDFs</button>
+              <button type="button" class="setup-btn" :class="permStudioTools ? 'green' : 'gray'" @click="togglePermission('studioTools')">LemAI Tools</button>
+              <button type="button" class="setup-btn drive" :disabled="driveConnecting" @click="connectDriveAction(false)">
+                <img :src="gdriveLogo" alt="" class="setup-drive-ico" />
+                <span>{{ driveConnecting ? 'Connecting...' : (driveSession ? 'Google Drive Connected' : 'Connect Google Drive') }}</span>
               </button>
             </div>
+            <p v-if="driveError" class="setup-error">{{ driveError }}</p>
+            <p v-else class="setup-hint">Click on options to turn on or off</p>
           </div>
+          <div class="setup-actions">
+            <button type="button" class="setup-btn green" @click="welcomeStep = 3">Next</button>
+          </div>
+        </template>
 
-          <!-- STEP 2: CHOOSE STARTING MODEL -->
-          <div v-else class="welcome-pane">
-            <div class="welcome-sec-head">
-              <div>
-                <strong>Select your starting AI model</strong>
-                <small class="welcome-sec-hint">Switch models or connect Ollama / LM Studio anytime from the model selector.</small>
-              </div>
+        <!-- Step 3: SmartSelect -->
+        <template v-else-if="welcomeStep === 3">
+          <div class="setup-main">
+            <h2 class="setup-title">LemAI SmartSelect</h2>
+            <svg class="setup-laptop" viewBox="0 0 200 130" fill="none" stroke="currentColor" stroke-width="7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+              <rect x="30" y="8" width="140" height="92" rx="9"/>
+              <path d="M12 112 H188"/>
+              <path d="M12 112 L30 100 M188 112 L170 100"/>
+              <path d="M76 55 L94 73 L128 36" stroke-width="11"/>
+            </svg>
+            <p class="setup-sub big">{{ deviceScanning ? 'Checking your device...' : 'We found the best model for your device' }}</p>
+            <div v-if="!showWelcomeModelList" class="setup-stack models">
+              <button type="button" class="setup-btn green" :disabled="deviceScanning" @click="showWelcomeModelList = false">{{ welcomeSelectedModelName }}</button>
+              <button type="button" class="setup-btn gray" @click="showWelcomeModelList = true">Choose another model</button>
             </div>
-
-            <!-- Smart Device Detection Card -->
-            <div class="device-card" :class="deviceProfile ? 'tier-' + deviceProfile.tier : ''">
-              <div v-if="deviceScanning" class="device-scan"><span class="csb-spinner"></span> Checking your device...</div>
-              <template v-else-if="deviceProfile">
-                <div class="device-top">
-                  <div class="device-title">
-                    <strong>Your device: {{ deviceProfile.tierLabel }}</strong>
-                    <small>
-                      {{ deviceProfile.cores ? deviceProfile.cores + ' CPU cores' : 'CPU unknown' }} •
-                      {{ deviceProfile.ramGB ? (deviceProfile.ramCapped ? '8+ GB' : deviceProfile.ramGB + ' GB') + ' memory' : 'memory unknown' }} •
-                      {{ deviceProfile.webgpu ? 'WebGPU ready' + (deviceProfile.gpuName ? ' (' + deviceProfile.gpuName + ')' : '') : 'No WebGPU' }}
-                    </small>
-                  </div>
-                  <button
-                    v-if="recommendedKey && welcomeSelectedModelId !== recommendedKey"
-                    type="button"
-                    class="device-use-btn"
-                    @click="pickWelcomeModel(recommendedKey)"
-                  >
-                    Use {{ recommendedModelName }}
-                  </button>
-                  <span v-else-if="recommendedKey" class="device-ok">✓ Best pick selected</span>
-                </div>
-                <small v-if="deviceProfile.reasons.length" class="device-note">{{ deviceProfile.reasons.join(' • ') }}</small>
-              </template>
-              <small v-else class="device-note">Couldn't read device specs — pick any model below.</small>
-            </div>
-
-            <div class="wm-group-label">LemAI Built-in Models</div>
-            <div class="welcome-model-grid">
+            <div v-else class="setup-stack models setup-model-list">
               <button
-                v-for="m in currentModels"
-                :key="m.id"
+                v-for="opt in welcomeModelOptions"
+                :key="opt.key"
                 type="button"
-                class="welcome-model-card"
-                :class="{ selected: welcomeSelectedModelId === m.id }"
-                @click="pickWelcomeModel(m.id)"
+                class="setup-btn"
+                :class="welcomeSelectedModelId === opt.key ? 'green' : 'gray'"
+                @click="pickWelcomeModel(opt.key); showWelcomeModelList = false"
               >
-                <div class="wm-top">
-                  <div class="wm-title-wrap">
-                    <strong>{{ m.name }}</strong>
-                    <span v-if="recommendedKey === m.id" class="wm-rec best">★ Best for your device</span>
-                    <span v-else-if="m.id === 'lemai-1-5-mini'" class="wm-rec">Fast Default</span>
-                  </div>
-                  <span class="wm-radio" :class="{ checked: welcomeSelectedModelId === m.id }">
-                    <span v-if="welcomeSelectedModelId === m.id">✓</span>
-                  </span>
-                </div>
-                <small class="wm-sub">{{ m.subtitle }}</small>
-                <div class="wm-meta">
-                  <span class="wm-pill">{{ m.sizeLabel }}</span>
-                  <span v-if="deviceProfile" class="wm-pill fit" :class="getFit(m).level">{{ getFit(m).label }}</span>
-                  <span v-else class="wm-pill subtle">Built-in</span>
-                </div>
+                {{ opt.name }}<span v-if="opt.key === recommendedKey" class="setup-star"> ★</span>
               </button>
             </div>
-
-            <div class="wm-group-label">Open &amp; Qwen Models (In-Browser WebGPU)</div>
-            <div class="welcome-model-grid">
-              <button
-                v-for="q in welcomeQwenPresets"
-                :key="q.repoId"
-                type="button"
-                class="welcome-model-card"
-                :class="{ selected: welcomeSelectedModelId === q.repoId }"
-                @click="pickWelcomeModel(q.repoId)"
-              >
-                <div class="wm-top">
-                  <div class="wm-title-wrap">
-                    <strong>{{ q.name }}</strong>
-                    <span v-if="recommendedKey === q.repoId" class="wm-rec best">★ Best for your device</span>
-                  </div>
-                  <span class="wm-radio" :class="{ checked: welcomeSelectedModelId === q.repoId }">
-                    <span v-if="welcomeSelectedModelId === q.repoId">✓</span>
-                  </span>
-                </div>
-                <small class="wm-sub">{{ q.subtitle }}</small>
-                <div class="wm-meta">
-                  <span class="wm-pill">{{ q.sizeLabel }}</span>
-                  <span v-if="deviceProfile" class="wm-pill fit" :class="getFit(q, true).level" :title="getFit(q, true).note">{{ getFit(q, true).label }}</span>
-                  <span v-else class="am-badge">{{ q.tag }}</span>
-                </div>
-              </button>
-            </div>
+            <p class="setup-hint">You can always change this later</p>
           </div>
-        </div>
+          <div class="setup-actions">
+            <button type="button" class="setup-btn green" @click="welcomeStep = 4">Next</button>
+          </div>
+        </template>
 
-        <!-- Clean Action Footer -->
-        <div class="welcome-foot">
-          <button
-            v-if="welcomeStep === 2"
-            type="button"
-            class="welcome-back-btn"
-            @click="welcomeStep = 1"
-          >
-            ← Back
-          </button>
-          <span v-else class="welcome-foot-note">You can change these anytime in Permissions.</span>
-
-          <button
-            v-if="welcomeStep === 1"
-            type="button"
-            class="drive-search-btn welcome-start-btn"
-            @click="welcomeStep = 2"
-          >
-            Next: Choose Model →
-          </button>
-          <button
-            v-else
-            type="button"
-            class="drive-search-btn welcome-start-btn"
-            @click="completeWelcome()"
-          >
-            Start with {{ welcomeSelectedModelName }} →
-          </button>
-        </div>
+        <!-- Step 4: All set -->
+        <template v-else>
+          <div class="setup-main">
+            <h2 class="setup-title">You're all set!</h2>
+            <svg class="setup-laptop" viewBox="0 0 200 130" fill="none" stroke="currentColor" stroke-width="7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+              <rect x="30" y="8" width="140" height="92" rx="9"/>
+              <path d="M12 112 H188"/>
+              <path d="M12 112 L30 100 M188 112 L170 100"/>
+              <path d="M76 55 L94 73 L128 36" stroke-width="11"/>
+            </svg>
+            <p class="setup-sub big">Get started by asking LemAI a question!</p>
+          </div>
+          <div class="setup-actions">
+            <button type="button" class="setup-btn green" @click="completeWelcome()">Done</button>
+          </div>
+        </template>
       </div>
     </div>
   </div>
@@ -8007,478 +7851,158 @@ onUnmounted(() => {
   color: #ffffff !important;
 }
 
-/* ---------- First-Time Welcome Modal (Polished 2-Step UI) ---------- */
+/* ---------- First-Time Setup Card ---------- */
 .welcome-backdrop {
-  background: rgba(0, 0, 0, 0.72);
-  backdrop-filter: blur(12px);
+  background: transparent;
+  backdrop-filter: none;
 }
-.welcome-modal {
-  width: min(620px, 100%);
-  max-height: min(88vh, 720px);
-  border-radius: 24px !important;
-  border: 1px solid rgba(255, 255, 255, 0.1) !important;
-  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(41, 182, 224, 0.08) !important;
+.setup-card {
+  /* 1 unit = 1px on a 1280x800 window; shrinks on smaller screens */
+  --u: min(1px, 0.125vh, 0.175vw);
+  position: relative;
+  width: calc(538 * var(--u));
+  height: calc(737 * var(--u));
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0 calc(28 * var(--u)) calc(33 * var(--u));
+  border-radius: calc(22 * var(--u));
+  background: #363636;
+  color: #ffffff;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
+  font-family: 'Staatliches', 'Oswald', 'Arial Narrow', Impact, sans-serif;
   animation: welcomePop 0.22s cubic-bezier(0.16, 1, 0.3, 1);
 }
 @keyframes welcomePop {
   from { opacity: 0; transform: translateY(10px) scale(0.98); }
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
-
-.welcome-hero {
-  position: relative;
-  flex-shrink: 0;
-  padding: 18px 24px 14px;
-  border-bottom: 1px solid var(--border);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.welcome-hero-glow {
+.setup-x {
   position: absolute;
-  top: -60px;
-  left: -30px;
-  width: 280px;
-  height: 180px;
-  background: radial-gradient(circle, rgba(41, 182, 224, 0.22) 0%, rgba(38, 169, 156, 0.08) 45%, transparent 72%);
-  pointer-events: none;
-}
-.welcome-hero-top {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-.welcome-logo-ring {
-  width: 54px;
-  height: 54px;
-  padding: 3px;
-  border-radius: 16px;
-  background: linear-gradient(135deg, rgba(38, 169, 156, 0.7), rgba(41, 182, 224, 0.7));
-  box-shadow: 0 8px 24px rgba(41, 182, 224, 0.22);
-  flex-shrink: 0;
-}
-.welcome-logo {
-  width: 100%;
-  height: 100%;
-  border-radius: 13px;
-  object-fit: cover;
-  display: block;
-}
-.welcome-hero-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.welcome-eyebrow {
-  font-size: 10.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: #38bdf8;
-}
-.welcome-hero-text h2 {
+  top: calc(29 * var(--u));
+  right: calc(28 * var(--u));
+  width: calc(32 * var(--u));
+  height: calc(32 * var(--u));
+  min-width: 0;
   margin: 0 !important;
-  font-size: 21px;
-  font-weight: 750;
-  letter-spacing: -0.02em;
-  color: var(--text);
-  line-height: 1.2;
-}
-.welcome-hero-text p {
-  margin: 2px 0 0 !important;
-  font-size: 13px;
-  color: var(--text-muted);
-  line-height: 1.4;
-}
-
-.welcome-stepper {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.ws-step {
-  display: inline-flex !important;
-  align-items: center !important;
-  gap: 8px !important;
-  padding: 5px 12px 5px 6px !important;
-  margin: 0 !important;
-  border-radius: 999px !important;
-  border: 1px solid var(--border) !important;
-  background: var(--bg) !important;
-  color: var(--text-muted) !important;
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 600;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  color: #ffffff !important;
   cursor: pointer;
-  transition: all 0.16s ease;
 }
-.ws-step.active {
-  border-color: rgba(41, 182, 224, 0.55) !important;
-  background: rgba(41, 182, 224, 0.12) !important;
-  color: var(--text) !important;
-}
-.ws-step.done {
-  border-color: rgba(38, 169, 156, 0.45) !important;
-  color: var(--text) !important;
-}
-.ws-num {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  font-size: 11px;
-  font-weight: 700;
-  background: var(--bg-pill);
-  color: var(--text-muted);
-}
-.ws-step.active .ws-num {
-  background: linear-gradient(135deg, #26a99c, #29b6e0);
-  color: #ffffff;
-}
-.ws-step.done .ws-num {
-  background: rgba(38, 169, 156, 0.25);
-  color: #2dd4bf;
-}
-.ws-line {
-  flex: 1;
-  height: 2px;
-  border-radius: 999px;
-  background: var(--border);
-  transition: background 0.2s ease;
-}
-.ws-line.filled {
-  background: linear-gradient(90deg, #26a99c, #29b6e0);
-}
-
-.welcome-body {
+.setup-x svg { display: block; width: 100%; height: 100%; }
+.setup-x:hover { opacity: 0.7; }
+.setup-main {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
-  scrollbar-width: none;
-  padding: 14px 24px 18px;
-}
-.welcome-body::-webkit-scrollbar { display: none; }
-.welcome-pane {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-}
-
-.welcome-sec-head {
-  display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  padding-top: calc(109 * var(--u));
+  text-align: center;
 }
-.welcome-sec-head strong {
-  display: block;
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--text);
-}
-.welcome-sec-hint {
-  display: block;
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.welcome-seg {
-  display: inline-flex;
-  padding: 3px;
-  border-radius: 999px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  gap: 2px;
-}
-.welcome-seg-btn {
-  padding: 5px 12px !important;
-  margin: 0 !important;
-  border: none !important;
-  border-radius: 999px !important;
-  background: transparent !important;
-  color: var(--text-muted) !important;
+.setup-title,
+.setup-sub,
+.setup-hint {
+  max-width: none !important;
+  padding: 0 !important;
   font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-.welcome-seg-btn.active {
-  background: var(--bg-pill-hover) !important;
-  color: var(--text) !important;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
-}
-
-.welcome-perm-list {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-.wp-row {
-  width: 100% !important;
-  display: flex !important;
-  align-items: center !important;
-  gap: 12px !important;
-  padding: 9px 14px !important;
-  margin: 0 !important;
-  border-radius: 14px !important;
-  border: 1px solid var(--border) !important;
-  background: var(--bg) !important;
-  text-align: left !important;
-  cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease;
-}
-.wp-row:hover {
-  border-color: rgba(41, 182, 224, 0.4) !important;
-  background: var(--bg-pill) !important;
-}
-.wp-row.on {
-  border-color: rgba(41, 182, 224, 0.28) !important;
-}
-.wp-ico {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-}
-.wp-ico.teal { background: rgba(38, 169, 156, 0.16); color: #2dd4bf; }
-.wp-ico.cyan { background: rgba(41, 182, 224, 0.16); color: #38bdf8; }
-.wp-ico.blue { background: rgba(96, 165, 250, 0.16); color: #60a5fa; }
-.wp-ico.violet { background: rgba(167, 139, 250, 0.16); color: #c084fc; }
-.wp-ico.amber { background: rgba(251, 191, 36, 0.16); color: #fbbf24; }
-
-.wp-copy {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.wp-copy strong {
-  font-size: 13px;
-  font-weight: 650;
-  color: var(--text);
-}
-.wp-copy small {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  line-height: 1.3;
-}
-
-.wp-switch {
-  width: 38px;
-  height: 22px;
-  border-radius: 999px;
-  padding: 2px;
-  background: var(--bg-pill-hover);
-  border: 1px solid var(--border);
-  display: inline-flex;
-  align-items: center;
-  transition: background 0.18s ease, border-color 0.18s ease;
-  flex-shrink: 0;
-}
-.wp-switch.on {
-  background: linear-gradient(135deg, #26a99c, #29b6e0);
-  border-color: transparent;
-}
-.wp-knob {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #ffffff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
-  transform: translateX(0);
-  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
-}
-.wp-switch.on .wp-knob {
-  transform: translateX(16px);
-}
-
-.wm-group-label {
-  font-size: 11px;
-  font-weight: 700;
+  font-weight: 400 !important;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--text-muted);
-  margin-top: 4px;
+  white-space: nowrap;
+  color: #ffffff;
 }
-.welcome-model-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-@media (max-width: 540px) {
-  .welcome-model-grid { grid-template-columns: 1fr; }
-}
-.welcome-model-card {
-  display: flex !important;
-  flex-direction: column !important;
-  align-items: flex-start !important;
-  gap: 6px !important;
-  padding: 13px 14px !important;
+.setup-title {
   margin: 0 !important;
-  border-radius: 14px !important;
-  border: 1px solid var(--border) !important;
-  background: var(--bg) !important;
-  text-align: left !important;
-  cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+  font-size: calc(72 * var(--u)) !important;
+  line-height: 1 !important;
 }
-.welcome-model-card:hover {
-  border-color: rgba(41, 182, 224, 0.45) !important;
-  background: var(--bg-pill) !important;
+.setup-sub {
+  margin: 0 !important;
+  font-size: calc(27 * var(--u)) !important;
+  line-height: 1.2 !important;
 }
-.welcome-model-card.selected {
-  border-color: #29b6e0 !important;
-  background: rgba(41, 182, 224, 0.1) !important;
-  box-shadow: 0 0 0 1px rgba(41, 182, 224, 0.3);
+.setup-sub.big { font-size: calc(32 * var(--u)) !important; }
+.setup-hint {
+  margin: calc(16 * var(--u)) 0 0 !important;
+  font-size: calc(27 * var(--u)) !important;
+  line-height: 1.2 !important;
 }
-.wm-top {
+.setup-laptop {
+  flex-shrink: 0;
+  width: calc(242 * var(--u));
+  height: calc(157 * var(--u));
+  margin-top: calc(26 * var(--u));
+  margin-bottom: calc(14 * var(--u));
+}
+.setup-stack {
   width: 100%;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  gap: calc(5 * var(--u));
+  margin-top: calc(14 * var(--u));
 }
-.wm-title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex-wrap: wrap;
+.setup-stack.models {
+  gap: calc(12 * var(--u));
+  margin-top: calc(10 * var(--u));
 }
-.welcome-model-card strong {
-  font-size: 13.5px;
-  font-weight: 700;
-  color: var(--text);
+.setup-model-list {
+  max-height: calc(138 * var(--u));
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
-.wm-rec {
-  font-size: 9.5px;
-  font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 999px;
-  background: rgba(38, 169, 156, 0.18);
-  color: #2dd4bf;
-}
-.wm-radio {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  border: 1.5px solid var(--border);
-  display: grid;
-  place-items: center;
-  font-size: 11px;
-  font-weight: 800;
-  color: #ffffff;
-  flex-shrink: 0;
-  transition: all 0.15s ease;
-}
-.wm-radio.checked {
-  border-color: transparent;
-  background: linear-gradient(135deg, #26a99c, #29b6e0);
-}
-.wm-sub {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  line-height: 1.35;
-}
-.wm-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: auto;
-  padding-top: 2px;
-}
-.wm-pill {
-  font-size: 10px;
-  font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--bg-pill);
-  color: var(--text-muted);
-}
-.wm-pill.fit.great { background: rgba(38, 169, 156, 0.18); color: #2dd4bf; }
-.wm-pill.fit.ok { background: rgba(251, 191, 36, 0.16); color: #fbbf24; }
-.wm-pill.fit.heavy { background: rgba(239, 68, 68, 0.16); color: #f87171; }
-.wm-rec.best {
-  background: linear-gradient(135deg, rgba(38, 169, 156, 0.3), rgba(41, 182, 224, 0.3));
-  color: #7dd3fc;
-}
-.device-card {
+.setup-actions {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 11px 14px;
-  border-radius: 14px;
-  border: 1px solid rgba(41, 182, 224, 0.3);
-  background: rgba(41, 182, 224, 0.07);
+  gap: calc(5 * var(--u));
 }
-.device-card.tier-low { border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.06); }
-.device-scan { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-muted); }
-.device-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.device-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.device-title strong { font-size: 13px; color: var(--text); }
-.device-title small, .device-note { font-size: 11.5px; color: var(--text-muted); line-height: 1.35; }
-.device-use-btn {
-  padding: 6px 12px !important;
-  margin: 0 !important;
-  border: none !important;
-  border-radius: 9px !important;
-  background: linear-gradient(135deg, #26a99c, #29b6e0) !important;
-  color: #fff !important;
-  font-size: 12px;
-  font-weight: 700;
-  cursor: pointer;
-}
-.device-ok { font-size: 12px; font-weight: 700; color: #2dd4bf; }
-.wm-pill.subtle {
-  background: transparent;
-  border: 1px solid var(--border);
-}
-
-.welcome-foot {
+.setup-btn {
   flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 13px 24px;
-  border-top: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.015);
-}
-.welcome-foot-note {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-.welcome-back-btn {
-  height: 38px;
-  padding: 0 14px !important;
+  width: 100% !important;
+  height: calc(63 * var(--u));
   margin: 0 !important;
-  border-radius: 11px !important;
-  border: 1px solid var(--border) !important;
-  background: transparent !important;
-  color: var(--text) !important;
-  font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 600;
+  padding: 0 calc(14 * var(--u)) !important;
+  border: none !important;
+  border-radius: calc(8 * var(--u)) !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  font-family: 'Helvetica Neue', Arial, sans-serif;
+  font-size: calc(25 * var(--u));
+  font-weight: 700;
+  line-height: 1.2;
+  color: #ffffff !important;
   cursor: pointer;
+  transition: filter 0.14s ease, transform 0.1s ease;
 }
-.welcome-back-btn:hover {
-  background: var(--bg-pill-hover) !important;
+.setup-actions .setup-btn { border-radius: 999px !important; }
+.setup-btn:hover:not(:disabled) { filter: brightness(1.1); }
+.setup-btn:active:not(:disabled) { transform: scale(0.99); }
+.setup-btn:disabled { opacity: 0.6; cursor: default; }
+.setup-btn.green { background: #00bf63 !important; }
+.setup-btn.gray { background: #545454 !important; }
+.setup-btn.drive {
+  position: relative;
+  background: linear-gradient(110deg, #3d9150 0%, #47b5ab 45%, #55d6ff 100%) !important;
 }
-.welcome-start-btn {
-  height: 40px;
-  padding: 0 20px !important;
-  border-radius: 11px !important;
-  font-size: 13px !important;
-  box-shadow: 0 6px 18px rgba(41, 182, 224, 0.25);
+.setup-drive-ico {
+  position: absolute;
+  left: calc(28 * var(--u));
+  width: calc(46 * var(--u));
+  height: calc(46 * var(--u));
+  padding: calc(6 * var(--u));
+  border-radius: calc(10 * var(--u));
+  background: #ffffff;
+  object-fit: contain;
 }
+.setup-error {
+  margin: calc(6 * var(--u)) 0 0 !important;
+  max-width: none !important;
+  font-family: 'Helvetica Neue', Arial, sans-serif;
+  font-size: calc(14 * var(--u));
+  line-height: 1.3;
+  color: #ff9b9b;
+}
+.setup-star { color: #ffe27a; margin-left: 0.3em; }
 </style>
