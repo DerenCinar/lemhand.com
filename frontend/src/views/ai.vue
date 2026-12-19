@@ -2027,6 +2027,7 @@ async function selectModel(m) {
         id: m.id,
         repoId: m.repoId,
         dtype: m.dtype || 'q4',
+        sizeLabel: m.sizeLabel,
       })
     } catch (err) {
       triggerModelLoadError(err)

@@ -3,6 +3,7 @@
 
 const CUSTOM_MODELS_KEY = "lemai_custom_models_v1";
 
+// Presets with an `mlcId` run on WebLLM; the rest run on Transformers.js.
 export const BROWSER_MODEL_PRESETS = [
   {
     repoId: "onnx-community/Qwen2.5-0.5B-Instruct",
@@ -15,8 +16,9 @@ export const BROWSER_MODEL_PRESETS = [
   {
     repoId: "onnx-community/Qwen2.5-1.5B-Instruct",
     name: "Qwen 2.5 1.5B",
-    subtitle: "In-browser WebGPU • Smart multilingual Qwen (~950 MB)",
-    sizeLabel: "~950 MB",
+    subtitle: "In-browser WebGPU • Smart multilingual Qwen (~900 MB)",
+    sizeLabel: "~900 MB",
+    mlcId: "Qwen2.5-1.5B-Instruct-q4f16_1-MLC",
     dtype: "q4f16",
     tag: "Qwen",
   },
@@ -51,6 +53,24 @@ export const BROWSER_MODEL_PRESETS = [
     sizeLabel: "~760 MB",
     dtype: "q4f16",
     tag: "Llama",
+  },
+  {
+    repoId: "mlc-ai/Qwen2.5-3B-Instruct-q4f16_1-MLC",
+    name: "Qwen 2.5 3B",
+    subtitle: "In-browser WebGPU • Stronger Qwen, needs ~3 GB GPU memory (~1.7 GB)",
+    sizeLabel: "~1.7 GB",
+    mlcId: "Qwen2.5-3B-Instruct-q4f16_1-MLC",
+    dtype: "q4f16",
+    tag: "Qwen",
+  },
+  {
+    repoId: "mlc-ai/Qwen2.5-7B-Instruct-q4f16_1-MLC",
+    name: "Qwen 2.5 7B",
+    subtitle: "In-browser WebGPU • Largest Qwen, needs ~6 GB GPU memory (~4.3 GB)",
+    sizeLabel: "~4.3 GB",
+    mlcId: "Qwen2.5-7B-Instruct-q4f16_1-MLC",
+    dtype: "q4f16",
+    tag: "Qwen",
   },
 ];
 

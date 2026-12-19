@@ -1,6 +1,10 @@
 // Dedicated Web Worker for running custom in-browser Hugging Face ONNX models
 // (Qwen 2.5, Qwen 3, DeepSeek-R1-Distill-Qwen, SmolLM2, Llama 3.2, etc.) via Transformers.js v3.
 // Loads @huggingface/transformers lazily from CDN only when the user selects an in-browser HF model.
+// Larger models are handed to WebLLM (webllm_engine.js) behind the same messages.
+
+import { BROWSER_MODEL_PRESETS } from "./custom_models.js";
+import { loadWebLlm, unloadWebLlm, stopWebLlm, generateWebLlm } from "./webllm_engine.js";
 
 const HF_CDN_URL = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1";
 
@@ -10,6 +14,7 @@ let loadedKey = "";
 let activeBackend = "wasm";
 let stoppingCriteria = null;
 let stopRequested = false;
+let useWebLlm = false;
 
 async function ensureTransformers() {
   if (tf) return tf;
@@ -21,10 +26,18 @@ async function ensureTransformers() {
   return tf;
 }
 
+// Above this download size the CPU (WASM) build can't fit in the browser's 32-bit memory.
+const MAX_CPU_FALLBACK_MB = 800;
+
+function sizeInMb(label) {
+  const m = /([\d.]+)\s*(GB|MB)/i.exec(label || "");
+  return m ? Number(m[1]) * (m[2].toUpperCase() === "GB" ? 1024 : 1) : 0;
+}
+
 async function detectWebGpu() {
   try {
     if (typeof navigator === "undefined" || !navigator.gpu) return false;
-    const adapter = await navigator.gpu.requestAdapter();
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
     return Boolean(adapter);
   } catch {
     return false;
@@ -37,13 +50,28 @@ self.onmessage = async (ev) => {
   if (msg.type === "stop") {
     stopRequested = true;
     stoppingCriteria?.interrupt?.();
+    if (useWebLlm) stopWebLlm();
     return;
   }
 
   if (msg.type === "load") {
-    const { id, repoId, dtype = "q4" } = msg;
+    const { id, repoId, dtype = "q4", sizeLabel } = msg;
     const key = `${repoId}::${dtype}`;
+    const mlcId = BROWSER_MODEL_PRESETS.find((p) => p.repoId === repoId)?.mlcId;
+    useWebLlm = Boolean(mlcId);
     try {
+      if (mlcId) {
+        await generator?.dispose?.();
+        generator = null;
+        loadedKey = "";
+        await loadWebLlm(mlcId, (progress) => {
+          self.postMessage({ type: "progress", id, loaded: Math.round(progress * 100), total: 100, phase: "Loading" });
+        });
+        self.postMessage({ type: "loaded", id, backend: "webgpu" });
+        return;
+      }
+      await unloadWebLlm();
+
       if (generator && loadedKey === key) {
         self.postMessage({ type: "loaded", id, backend: activeBackend });
         return;
@@ -115,7 +143,9 @@ self.onmessage = async (ev) => {
           progress_callback,
         });
       } catch (primaryErr) {
-        if (chosenBackend === "webgpu") {
+        console.error(`[LemAI] ${chosenBackend} load failed for ${repoId} (${dtype})`, primaryErr);
+        const gpuError = String(primaryErr?.message || primaryErr);
+        if (chosenBackend === "webgpu" && sizeInMb(sizeLabel) <= MAX_CPU_FALLBACK_MB) {
           chosenBackend = "wasm";
           self.postMessage({
             type: "progress",
@@ -124,11 +154,17 @@ self.onmessage = async (ev) => {
             total: 100,
             phase: "WebGPU fallback → loading on CPU (WASM)...",
           });
-          generator = await lib.pipeline("text-generation", repoId, {
-            device: "wasm",
-            dtype: dtype === "q4f16" ? "q4" : dtype,
-            progress_callback,
-          });
+          try {
+            generator = await lib.pipeline("text-generation", repoId, {
+              device: "wasm",
+              dtype: dtype === "q4f16" ? "q4" : dtype,
+              progress_callback,
+            });
+          } catch (cpuErr) {
+            throw new Error(`GPU: ${gpuError} | CPU: ${cpuErr?.message || cpuErr}`);
+          }
+        } else if (chosenBackend === "webgpu") {
+          throw new Error(`GPU: ${gpuError}`);
         } else {
           throw primaryErr;
         }
@@ -149,6 +185,20 @@ self.onmessage = async (ev) => {
 
   if (msg.type === "generate") {
     const { reqId, messages = [], params = {} } = msg;
+    if (useWebLlm) {
+      stopRequested = false;
+      const t0 = performance.now();
+      const rate = (n) => n / Math.max(0.001, (performance.now() - t0) / 1000);
+      try {
+        const { text, tokens } = await generateWebLlm(messages, params, (soFar, n) => {
+          self.postMessage({ type: "token", reqId, text: soFar.trimStart(), tokens: n, tokPerSec: rate(n) });
+        });
+        self.postMessage({ type: "done", reqId, text: text.trim(), stopped: stopRequested, tokens, tokPerSec: rate(tokens) });
+      } catch (err) {
+        self.postMessage({ type: "error", reqId, message: String(err?.message || err || "Generation failed") });
+      }
+      return;
+    }
     if (!generator || !tf) {
       self.postMessage({ type: "error", reqId, message: "Model not loaded yet." });
       return;
